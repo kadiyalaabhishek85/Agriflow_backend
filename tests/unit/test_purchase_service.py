@@ -20,7 +20,9 @@ async def test_create_update_delete_seed(db_session, super_admin):
     updated = await purchase_service.update_seed(db_session, admin=super_admin, seed_id=seed.id, price_per_kg=Decimal("50.00"))
     assert updated.price_per_kg == Decimal("50.00")
 
-    await purchase_service.delete_seed(db_session, admin=super_admin, seed_id=seed.id)
+    await purchase_service.delete_seed(
+        db_session, admin=super_admin, seed_id=seed.id, reason="Discontinued"
+    )
     await db_session.commit()
 
     active = await purchase_service.list_seeds(db_session, active_only=True)
@@ -66,7 +68,9 @@ async def test_purchase_inactive_seed_rejected(db_session, active_farmer, super_
         price_per_kg=Decimal("10.00"), stock_kg=Decimal("50"), description=None, image_url=None,
     )
     await db_session.commit()
-    await purchase_service.delete_seed(db_session, admin=super_admin, seed_id=seed.id)
+    await purchase_service.delete_seed(
+        db_session, admin=super_admin, seed_id=seed.id, reason="Discontinued"
+    )
     await db_session.commit()
 
     with pytest.raises(ConflictError):

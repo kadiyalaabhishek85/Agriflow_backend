@@ -2,7 +2,7 @@ import uuid
 from datetime import datetime
 from decimal import Decimal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app.models.enums import PaymentStatus
 from app.schemas.common import ORMBase
@@ -63,6 +63,18 @@ class SeedUpdate(BaseModel):
     description: str | None = None
     image_url: str | None = None
     is_active: bool | None = None
+
+
+class SeedDeleteRequest(BaseModel):
+    reason: str = Field(min_length=1, max_length=500)
+
+    @field_validator("reason")
+    @classmethod
+    def _reason_must_not_be_blank(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("A deletion reason is required")
+        return value
 
 
 class SeedPurchaseCreate(BaseModel):

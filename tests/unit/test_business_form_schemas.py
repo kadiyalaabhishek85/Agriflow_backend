@@ -3,8 +3,9 @@ from decimal import Decimal
 import pytest
 from pydantic import ValidationError
 
-from app.schemas.admin import TransactionCreateRequest
+from app.schemas.admin import TransactionCreateRequest, TransactionPayRequest
 from app.schemas.grain import GrainProcureRequest
+from app.schemas.seed import SeedDeleteRequest
 from app.schemas.warehouse import WarehouseCreate, WarehouseUpdate
 
 
@@ -65,3 +66,31 @@ def test_manual_transaction_rejects_excess_decimal_precision():
             amount="12.345",
             direction="credit",
         )
+
+
+def test_seed_delete_requires_a_non_blank_audit_reason():
+    assert SeedDeleteRequest(reason="  Product discontinued  ").reason == (
+        "Product discontinued"
+    )
+    with pytest.raises(ValidationError):
+        SeedDeleteRequest(reason="   ")
+
+
+def test_settlement_requires_reference_for_electronic_payments():
+    assert TransactionPayRequest(payment_method="cash").payment_method == "cash"
+    with pytest.raises(ValidationError):
+        TransactionPayRequest(payment_method="upi")
+    with pytest.raises(ValidationError):
+        TransactionPayRequest(payment_method="upi", reference_number="UTR-123")
+    payment = TransactionPayRequest(
+        payment_method="upi",
+        upi_id="  farmer@upi  ",
+        reference_number="  UTR-123  ",
+    )
+    assert payment.upi_id == "farmer@upi"
+    assert payment.reference_number == "UTR-123"
+    rtgs_payment = TransactionPayRequest(
+        payment_method="rtgs",
+        reference_number="  REF-123  ",
+    )
+    assert rtgs_payment.reference_number == "REF-123"

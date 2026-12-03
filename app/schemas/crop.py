@@ -2,7 +2,7 @@ import uuid
 from datetime import date, datetime
 from decimal import Decimal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app.models.enums import CropStatus, VisitStatus
 from app.schemas.common import ORMBase
@@ -49,6 +49,13 @@ class VisitScheduleUpdate(BaseModel):
     staff_id: uuid.UUID | None = None
     scheduled_date: date | None = None
 
+    @field_validator("scheduled_date")
+    @classmethod
+    def _scheduled_date_not_in_past(cls, value: date | None) -> date | None:
+        if value is not None and value < date.today():
+            raise ValueError("scheduled_date cannot be in the past")
+        return value
+
 
 class VisitCompleteRequest(BaseModel):
     verified_acres: Decimal = Field(gt=0)
@@ -64,3 +71,10 @@ class FarmVisitCreate(BaseModel):
     visit_month: int = Field(ge=1, le=6)
     scheduled_date: date
     staff_id: uuid.UUID | None = None
+
+    @field_validator("scheduled_date")
+    @classmethod
+    def _scheduled_date_not_in_past(cls, value: date) -> date:
+        if value < date.today():
+            raise ValueError("scheduled_date cannot be in the past")
+        return value

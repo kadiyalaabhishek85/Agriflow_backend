@@ -95,7 +95,15 @@ async def list_transactions_for_actor(
 
 
 async def mark_transaction_paid(
-    db: AsyncSession, *, actor: User, transaction_id: uuid.UUID, description: str | None
+    db: AsyncSession,
+    *,
+    actor: User,
+    transaction_id: uuid.UUID,
+    description: str | None,
+    payment_method: str = "cash",
+    upi_id: str | None = None,
+    reference_number: str | None = None,
+    payment_proof_path: str | None = None,
 ) -> Transaction:
     result = await db.execute(
         select(Transaction).where(Transaction.id == transaction_id).with_for_update()
@@ -113,6 +121,10 @@ async def mark_transaction_paid(
         )
 
     txn.status = TransactionStatus.COMPLETED
+    txn.payment_method = payment_method
+    txn.upi_id = upi_id
+    txn.transaction_id = reference_number
+    txn.payment_proof_path = payment_proof_path
     if description:
         txn.description = description
 
@@ -154,7 +166,13 @@ async def mark_transaction_paid(
     )
     await audit_service.record(
         db, actor_id=actor.id, action="transaction.pay", entity_type="transaction", entity_id=txn.id,
-        new_value={"status": txn.status.value, "amount": str(txn.amount)},
+        new_value={
+            "status": txn.status.value,
+            "amount": str(txn.amount),
+            "payment_method": payment_method,
+            "reference_number": reference_number,
+            "has_payment_proof": payment_proof_path is not None,
+        },
     )
     await db.flush()
     return txn

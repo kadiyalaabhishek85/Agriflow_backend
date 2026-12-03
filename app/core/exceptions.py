@@ -53,6 +53,11 @@ class RateLimitedError(AppError):
     code = "RATE_LIMITED"
 
 
+class ServiceUnavailableError(AppError):
+    status_code = 503
+    code = "SERVICE_UNAVAILABLE"
+
+
 class InvalidStateTransitionError(AppError):
     """E.g. attempting grain_sale pending -> paid without going through
     approved. See Master Plan §23 / §8 / Module 8."""

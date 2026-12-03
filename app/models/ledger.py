@@ -64,6 +64,8 @@ class Transaction(Base, UUIDPKMixin, CreatedAtOnlyMixin):
     amount: Mapped[float] = mapped_column(Numeric(14, 2), nullable=False)
     upi_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
     transaction_id: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    payment_method: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    payment_proof_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
     direction: Mapped[TransactionDirection] = mapped_column(
         SAEnum(
             TransactionDirection, name="transaction_direction", native_enum=False,

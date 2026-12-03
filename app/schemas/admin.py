@@ -1,9 +1,9 @@
 import uuid
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Annotated
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field, StringConstraints
+from pydantic import BaseModel, Field, StringConstraints, model_validator
 
 from app.models.enums import (
     GrainGrade,
@@ -26,6 +26,10 @@ class TransactionPublic(ORMBase):
     direction: TransactionDirection
     status: TransactionStatus
     description: str | None
+    transaction_id: str | None = None
+    payment_method: str | None = None
+    upi_id: str | None = None
+    payment_proof_url: str | None = None
     invoice_number: str | None
     created_at: datetime
 
@@ -172,7 +176,29 @@ class TransactionCreateRequest(BaseModel):
 
 
 class TransactionPayRequest(BaseModel):
-    description: str | None = None
+    payment_method: Literal["cash", "upi", "rtgs"] = "cash"
+    upi_id: Annotated[
+        str | None, StringConstraints(strip_whitespace=True, min_length=1, max_length=255)
+    ] = None
+    reference_number: Annotated[
+        str | None, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)
+    ] = None
+    payment_proof_path: Annotated[
+        str | None, StringConstraints(strip_whitespace=True, max_length=500)
+    ] = None
+    description: Annotated[
+        str | None, StringConstraints(strip_whitespace=True, max_length=1000)
+    ] = None
+
+    @model_validator(mode="after")
+    def _require_reference_for_electronic_payments(self):
+        if self.payment_method != "cash" and not self.reference_number:
+            raise ValueError("A payment reference is required for UPI or RTGS")
+        if self.payment_method == "upi" and not self.upi_id:
+            raise ValueError("A UPI ID or sender number is required for UPI payments")
+        if self.payment_method != "upi" and self.upi_id:
+            raise ValueError("UPI ID can only be provided for UPI payments")
+        return self
 
 
 class PublicStatsResponse(BaseModel):

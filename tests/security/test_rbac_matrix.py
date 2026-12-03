@@ -149,14 +149,14 @@ ENDPOINTS: list[tuple[str, str, set[str], dict | None]] = [
         "POST",
         "/api/v1/farm-visits",
         {MANAGER, SUPER_ADMIN},
-        {"crop_id": _ID, "visit_month": 1, "scheduled_date": "2026-01-01"},
+        {"crop_id": _ID, "visit_month": 1, "scheduled_date": "2099-01-01"},
     ),
     ("POST", "/api/v1/farm-visits/reminders", {MANAGER, SUPER_ADMIN}, None),
     (
         "PATCH",
         f"/api/v1/farm-visits/{_ID}/schedule",
         {MANAGER, SUPER_ADMIN},
-        {"scheduled_date": "2026-01-01"},
+        {"scheduled_date": "2099-01-01"},
     ),
     (
         "PATCH",

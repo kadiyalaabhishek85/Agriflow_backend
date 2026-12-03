@@ -100,6 +100,20 @@ async def notify_roles(
     db.add_all(notes)
     await db.flush()
     for note in notes:
+        push_service.enqueue(
+            db,
+            push_service.Push(
+                user_id=note.user_id,
+                title=title,
+                body=message,
+                data={
+                    "notification_id": str(note.id),
+                    "type": type_.value,
+                    "reference_type": reference_type or "",
+                    "reference_id": str(reference_id) if reference_id else "",
+                },
+            ),
+        )
         await event_service.publish_to_user(
             note.user_id,
             event_service.EVENT_NOTIFICATION,

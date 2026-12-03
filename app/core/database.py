@@ -47,10 +47,9 @@ class Base(DeclarativeBase):
 
 async def get_db() -> AsyncGenerator[AsyncSession, None]:
     """FastAPI dependency — yields a request-scoped session, commits on
-    success, rolls back on any exception, always closes. Push
-    notifications queued during the request are sent only once the
-    commit has succeeded."""
-    from app.services import push_service
+    success, rolls back on any exception, always closes. Notifications
+    queued during the request are sent only once the commit has succeeded."""
+    from app.services import push_service, sms_service
 
     async with AsyncSessionLocal() as session:
         try:
@@ -59,9 +58,11 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
         except Exception:
             await session.rollback()
             push_service.discard(session)
+            sms_service.discard(session)
             raise
         else:
             push_service.dispatch_after_commit(push_service.drain(session))
+            sms_service.dispatch_after_commit(sms_service.drain(session))
         finally:
             await session.close()
 
@@ -69,12 +70,17 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
 @asynccontextmanager
 async def session_scope() -> AsyncGenerator[AsyncSession, None]:
     """Non-FastAPI context manager for scripts / background workers."""
+    from app.services import sms_service
+
     async with AsyncSessionLocal() as session:
         try:
             yield session
             await session.commit()
         except Exception:
             await session.rollback()
+            sms_service.discard(session)
             raise
+        else:
+            sms_service.dispatch_after_commit(sms_service.drain(session))
         finally:
             await session.close()

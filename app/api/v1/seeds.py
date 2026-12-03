@@ -11,7 +11,13 @@ from app.models.enums import UserRole
 from app.models.seed import Seed
 from app.models.warehouse import Warehouse
 from app.schemas.common import SuccessResponse
-from app.schemas.seed import SeedCreate, SeedPublic, SeedUpdate, SeedWarehouseAssign
+from app.schemas.seed import (
+    SeedCreate,
+    SeedDeleteRequest,
+    SeedPublic,
+    SeedUpdate,
+    SeedWarehouseAssign,
+)
 from app.schemas.warehouse import WarehouseBrief
 from app.services import purchase_service
 
@@ -99,10 +105,13 @@ async def update_seed(
 @router.delete("/{seed_id}", status_code=204)
 async def delete_seed(
     seed_id: uuid.UUID,
+    body: SeedDeleteRequest,
     admin: Annotated[object, Depends(require_permission("seed.manage"))],
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
-    await purchase_service.delete_seed(db, admin=admin, seed_id=seed_id)
+    await purchase_service.delete_seed(
+        db, admin=admin, seed_id=seed_id, reason=body.reason
+    )
 
 
 # ── Seed-Warehouse Sub-resource Endpoints (Option B) ──────────────────────────

@@ -33,7 +33,7 @@ from app.models.seed import Seed, SeedPurchase, SeedWarehouse
 from app.models.user import User
 from app.models.warehouse import Warehouse
 from app.schemas.common import PageParams
-from app.services import audit_service, notification_service, region_scope
+from app.services import audit_service, notification_service, region_scope, sms_service
 
 
 def _generate_invoice_number(prefix: str) -> str:
@@ -165,13 +165,20 @@ async def create_seed(db: AsyncSession, *, admin: User, **fields) -> Seed:
     await db.flush()
 
     await audit_service.record(db, actor_id=admin.id, action="seed.create", entity_type="seed", entity_id=seed.id)
+    if seed.is_active and Decimal(str(seed.stock_kg)) < sms_service.LOW_STOCK_THRESHOLD_KG:
+        sms_service.enqueue_low_stock_alert(
+            db, seed_id=seed.id, seed_name=seed.name, stock_kg=Decimal(str(seed.stock_kg))
+        )
     return seed
 
 
 async def update_seed(db: AsyncSession, *, admin: User, seed_id: uuid.UUID, **fields) -> Seed:
-    seed = await db.get(Seed, seed_id)
+    seed = (
+        await db.execute(select(Seed).where(Seed.id == seed_id).with_for_update())
+    ).scalar_one_or_none()
     if seed is None:
         raise NotFoundError("Seed not found")
+    previous_stock = Decimal(str(seed.stock_kg))
 
     warehouse_ids_provided = "warehouse_ids" in fields
     warehouse_ids = fields.pop("warehouse_ids", None)
@@ -201,15 +208,29 @@ async def update_seed(db: AsyncSession, *, admin: User, seed_id: uuid.UUID, **fi
 
     await audit_service.record(db, actor_id=admin.id, action="seed.update", entity_type="seed", entity_id=seed.id)
     await db.flush()
+    current_stock = Decimal(str(seed.stock_kg))
+    if seed.is_active and sms_service.is_low_stock_transition(previous_stock, current_stock):
+        sms_service.enqueue_low_stock_alert(
+            db, seed_id=seed.id, seed_name=seed.name, stock_kg=current_stock
+        )
     return seed
 
 
-async def delete_seed(db: AsyncSession, *, admin: User, seed_id: uuid.UUID) -> None:
+async def delete_seed(
+    db: AsyncSession, *, admin: User, seed_id: uuid.UUID, reason: str
+) -> None:
     seed = await db.get(Seed, seed_id)
     if seed is None:
         raise NotFoundError("Seed not found")
     seed.is_active = False  # soft delete — preserves purchase history integrity
-    await audit_service.record(db, actor_id=admin.id, action="seed.delete", entity_type="seed", entity_id=seed.id)
+    await audit_service.record(
+        db,
+        actor_id=admin.id,
+        action="seed.delete",
+        entity_type="seed",
+        entity_id=seed.id,
+        new_value={"reason": reason},
+    )
     await db.flush()
 
 
@@ -285,10 +306,17 @@ async def purchase_seeds(
             details={"available_kg": str(seed.stock_kg), "requested_kg": str(quantity_kg)},
         )
 
+    previous_stock = Decimal(str(seed.stock_kg))
+
     # 5. Move the quantity from sellable stock onto hold until the
     #    order is paid for and collected (or fails and is restocked).
     seed.stock_kg -= quantity_kg
     seed.on_hold_kg = (seed.on_hold_kg or Decimal("0")) + quantity_kg
+    current_stock = Decimal(str(seed.stock_kg))
+    if sms_service.is_low_stock_transition(previous_stock, current_stock):
+        sms_service.enqueue_low_stock_alert(
+            db, seed_id=seed.id, seed_name=seed.name, stock_kg=current_stock
+        )
 
     # 6. Insert purchase (Decimal arithmetic throughout — Master Plan §20).
     total_amount = (unit_price * quantity_kg).quantize(Decimal("0.01"))

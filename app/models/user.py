@@ -43,6 +43,9 @@ class User(Base, UUIDPKMixin, TimestampMixin):
         default=UserStatus.PENDING,
     )
     first_login: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    sms_low_stock_alerts_enabled: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default="false", nullable=False
+    )
 
     # Bridge column for the legacy `users.id BIGSERIAL` during cutover
     # (Master Plan §6). Nullable; only populated for accounts migrated

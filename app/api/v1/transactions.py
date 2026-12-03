@@ -7,12 +7,25 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
 from app.core.dependencies import Pagination, require_permission
-from app.schemas.admin import TransactionCreateRequest, TransactionPayRequest, TransactionPublic
+from app.core.exceptions import ValidationError
+from app.integrations import storage
+from app.schemas.admin import (
+    TransactionCreateRequest,
+    TransactionPayRequest,
+    TransactionPublic,
+)
 from app.schemas.common import PaginatedResponse, SuccessResponse
 from app.schemas.common import Pagination as PaginationSchema
 from app.services import ledger_service
 
 router = APIRouter(prefix="/transactions", tags=["transactions"])
+
+
+def _transaction_public(txn) -> TransactionPublic:
+    response = TransactionPublic.model_validate(txn)
+    if txn.payment_proof_path:
+        response.payment_proof_url = storage.read_url(txn.payment_proof_path)
+    return response
 
 
 @router.get("", response_model=PaginatedResponse[TransactionPublic])
@@ -38,7 +51,7 @@ async def list_transactions(
     )
     total_pages = (total + params.page_size - 1) // params.page_size if total else 0
     return PaginatedResponse(
-        data=[TransactionPublic.model_validate(t) for t in txns],
+        data=[_transaction_public(t) for t in txns],
         pagination=PaginationSchema(page=params.page, page_size=params.page_size, total=total, total_pages=total_pages),
     )
 
@@ -59,7 +72,7 @@ async def create_transaction(
         description=body.description,
         status=body.status,
     )
-    return SuccessResponse(data=TransactionPublic.model_validate(txn))
+    return SuccessResponse(data=_transaction_public(txn))
 
 
 @router.patch("/{transaction_id}/pay", response_model=SuccessResponse[TransactionPublic])
@@ -69,7 +82,18 @@ async def pay_transaction(
     actor: Annotated[object, Depends(require_permission("transaction.pay"))],
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
+    if body.payment_proof_path and not body.payment_proof_path.startswith(
+        f"{storage.BUCKET_MAP['documents']}/"
+    ):
+        raise ValidationError("Payment proof must be uploaded to the documents bucket")
     txn = await ledger_service.mark_transaction_paid(
-        db, actor=actor, transaction_id=transaction_id, description=body.description
+        db,
+        actor=actor,
+        transaction_id=transaction_id,
+        description=body.description,
+        payment_method=body.payment_method,
+        upi_id=body.upi_id,
+        reference_number=body.reference_number,
+        payment_proof_path=body.payment_proof_path,
     )
-    return SuccessResponse(data=TransactionPublic.model_validate(txn))
+    return SuccessResponse(data=_transaction_public(txn))
