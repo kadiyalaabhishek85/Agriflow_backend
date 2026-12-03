@@ -187,6 +187,8 @@ async def review_grain_sale(
     bad_quantity_kg: Decimal,
     rejection_reason: str | None,
     approve: bool,
+    price_per_kg: Decimal | None = None,
+    total_amount: Decimal | None = None,
 ) -> GrainSale:
     from app.core.exceptions import ConflictError
     from app.models.enums import BookingStatus
@@ -280,18 +282,27 @@ async def review_grain_sale(
     sale.status = target_status
 
     if approve:
-        # Pin the rate at approval time — look up today's market rate for
-        # this grain_type/grade and freeze it onto the sale row so a later
-        # rate change never retroactively alters a completed sale.
-        price_per_kg = await market_rate_service.resolve_price_per_kg(
-            db, crop_type=sale.grain_type, grade=sale.grade
+        # Resolve the market rate unless the admin explicitly supplied an
+        # adjusted rate or total payout during review.
+        if price_per_kg is not None:
+            resolved_rate = price_per_kg
+        elif total_amount is not None and good_quantity_kg > 0:
+            resolved_rate = (total_amount / good_quantity_kg).quantize(Decimal("0.01"))
+        else:
+            resolved_rate = await market_rate_service.resolve_price_per_kg(
+                db, crop_type=sale.grain_type, grade=sale.grade
+            )
+        resolved_total = (
+            total_amount.quantize(Decimal("0.01"))
+            if total_amount is not None
+            else (resolved_rate * good_quantity_kg).quantize(Decimal("0.01"))
         )
-        if price_per_kg <= 0:
+        if resolved_rate <= 0 and resolved_total <= 0:
             raise ValidationError(
                 f"No active market rate configured for {sale.grain_type} (Grade {sale.grade.value})"
             )
-        sale.price_per_kg = price_per_kg
-        sale.total_amount = (price_per_kg * good_quantity_kg).quantize(Decimal("0.01"))
+        sale.price_per_kg = resolved_rate
+        sale.total_amount = resolved_total
     elif old_status == GrainSaleStatus.RECEIVED and booking is not None and prior_good_kg > 0:
         # Roll back warehouse inventory & load that inspect_booking credited.
         inv = (
@@ -623,6 +634,8 @@ async def update_yield(
     sale_id: uuid.UUID,
     good_material_kg: Decimal,
     wastage_kg: Decimal,
+    price_per_kg: Decimal | None = None,
+    total_amount: Decimal | None = None,
 ) -> GrainSale:
     from app.core.exceptions import ConflictError
 
@@ -634,15 +647,32 @@ async def update_yield(
     if sale.status in (GrainSaleStatus.PAID, GrainSaleStatus.REJECTED):
         raise ConflictError(f"Cannot adjust the yield of a {sale.status.value} grain sale")
 
-    old = {"good_material_kg": str(sale.good_material_kg), "wastage_kg": str(sale.wastage_kg)}
-    price_per_kg = await market_rate_service.resolve_price_per_kg(
-        db, crop_type=sale.grain_type, grade=sale.grade
+    old = {
+        "good_material_kg": str(sale.good_material_kg),
+        "wastage_kg": str(sale.wastage_kg),
+        "price_per_kg": str(sale.price_per_kg) if sale.price_per_kg is not None else None,
+        "total_amount": str(sale.total_amount),
+    }
+    if price_per_kg is not None:
+        resolved_price = price_per_kg
+    elif total_amount is not None and good_material_kg > 0:
+        resolved_price = (total_amount / good_material_kg).quantize(Decimal("0.01"))
+    else:
+        resolved_price = await market_rate_service.resolve_price_per_kg(
+            db, crop_type=sale.grain_type, grade=sale.grade
+        )
+
+    resolved_total = (
+        total_amount.quantize(Decimal("0.01"))
+        if total_amount is not None
+        else (resolved_price * good_material_kg).quantize(Decimal("0.01"))
     )
+
     sale.good_material_kg = good_material_kg
     sale.wastage_kg = wastage_kg
     sale.raw_material_kg = good_material_kg + wastage_kg
-    sale.price_per_kg = price_per_kg
-    sale.total_amount = (price_per_kg * good_material_kg).quantize(Decimal("0.01"))
+    sale.price_per_kg = resolved_price
+    sale.total_amount = resolved_total
     if sale.status == GrainSaleStatus.PENDING:
         sale.status = GrainSaleStatus.RECEIVED
 
@@ -658,7 +688,12 @@ async def update_yield(
     await audit_service.record(
         db, actor_id=manager.id, action="grain_sale.yield_update", entity_type="grain_sale",
         entity_id=sale.id, old_value=old,
-        new_value={"good_material_kg": str(good_material_kg), "wastage_kg": str(wastage_kg)},
+        new_value={
+            "good_material_kg": str(good_material_kg),
+            "wastage_kg": str(wastage_kg),
+            "price_per_kg": str(resolved_price),
+            "total_amount": str(resolved_total),
+        },
     )
     await db.flush()
     return sale

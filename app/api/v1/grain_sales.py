@@ -64,6 +64,8 @@ async def review_grain_sale(
         bad_quantity_kg=body.bad_quantity_kg,
         rejection_reason=body.rejection_reason,
         approve=body.approve,
+        price_per_kg=body.price_per_kg,
+        total_amount=body.total_amount,
     )
     return SuccessResponse(data=GrainSalePublic.model_validate(sale))
 
@@ -104,7 +106,12 @@ async def update_grain_yield(
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     sale = await grain_sale_service.update_yield(
-        db, manager=manager, sale_id=sale_id,
-        good_material_kg=body.good_material_kg, wastage_kg=body.wastage_kg,
+        db,
+        manager=manager,
+        sale_id=sale_id,
+        good_material_kg=body.good_material_kg,
+        wastage_kg=body.wastage_kg,
+        price_per_kg=body.price_per_kg,
+        total_amount=body.total_amount,
     )
     return SuccessResponse(data=GrainSalePublic.model_validate(sale))

@@ -48,6 +48,8 @@ class GrainSaleReviewRequest(BaseModel):
     bad_quantity_kg: Decimal = Field(ge=0, max_digits=14, decimal_places=2)
     rejection_reason: str | None = None
     approve: bool = True
+    price_per_kg: Decimal | None = Field(default=None, ge=0, max_digits=14, decimal_places=2)
+    total_amount: Decimal | None = Field(default=None, ge=0, max_digits=14, decimal_places=2)
 
 
 class GrainSalePayRequest(BaseModel):
@@ -84,3 +86,5 @@ class BookingInspectionRequest(BaseModel):
 class GrainYieldUpdateRequest(BaseModel):
     good_material_kg: Decimal = Field(ge=0, max_digits=14, decimal_places=2)
     wastage_kg: Decimal = Field(ge=0, max_digits=14, decimal_places=2)
+    price_per_kg: Decimal | None = Field(default=None, ge=0, max_digits=14, decimal_places=2)
+    total_amount: Decimal | None = Field(default=None, ge=0, max_digits=14, decimal_places=2)
