@@ -708,3 +708,21 @@ async def test_farmer_and_manager_operations_notify_super_admin(
     assert rejected_resp.status_code == 200, rejected_resp.text
     for item in rejected_resp.json()["data"]:
         assert item["status"] == "rejected"
+
+
+async def test_unhandled_500_preserves_cors_headers(client, monkeypatch):
+    from app.services import auth_service
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError("simulated unexpected failure")
+
+    monkeypatch.setattr(auth_service, "authenticate", boom)
+
+    resp = await client.post(
+        "/api/v1/auth/login",
+        headers={"Origin": "http://localhost:51293"},
+        json={"phone": "9999900000", "password": "wrongpassword"},
+    )
+    assert resp.status_code == 500
+    assert resp.headers.get("access-control-allow-origin") == "http://localhost:51293"
+    assert resp.json()["error"]["code"] == "INTERNAL_ERROR"

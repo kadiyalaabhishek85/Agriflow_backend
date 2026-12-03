@@ -64,6 +64,7 @@ ROLE_PERMISSIONS: dict[UserRole, set[str]] = {
         "notification.read.own",
         "dashboard.admin.read",
         "report.read",
+        "device.register.own",
     },
     UserRole.SUPER_ADMIN: {"*"},
 }

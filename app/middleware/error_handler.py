@@ -99,3 +99,38 @@ def register_exception_handlers(app: FastAPI) -> None:
             status_code=500,
             content=_envelope("INTERNAL_ERROR", "An unexpected error occurred", {}, request),
         )
+
+
+class UnhandledExceptionEnvelopeMiddleware:
+    """ASGI wrapper placed *inside* CORSMiddleware so unhandled exceptions
+    produce the standard 500 JSON envelope while still flowing through
+    CORSMiddleware (preserving Access-Control-Allow-Origin headers)."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        response_started = False
+
+        async def send_wrapper(message):
+            nonlocal response_started
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_wrapper)
+        except Exception as exc:  # noqa: BLE001
+            if response_started:
+                raise
+            request = Request(scope, receive=receive)
+            logger.error("unhandled_exception", path=str(request.url), error=str(exc))
+            resp = JSONResponse(
+                status_code=500,
+                content=_envelope("INTERNAL_ERROR", "An unexpected error occurred", {}, request),
+            )
+            await resp(scope, receive, send)

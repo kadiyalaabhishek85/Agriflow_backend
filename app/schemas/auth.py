@@ -80,6 +80,10 @@ class RefreshRequest(BaseModel):
     refresh_token: str
 
 
+class LogoutRequest(BaseModel):
+    fcm_token: str | None = Field(default=None, max_length=4096)
+
+
 class UserPublic(ORMBase):
     id: uuid.UUID
     name: str

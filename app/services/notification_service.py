@@ -1,22 +1,73 @@
 """
 Single insertion point for notifications (Master Plan Module 10).
 
-Every module that used to insert into `notifications` directly from
-multiple call sites (a real duplicate-notification bug class already
-seen once in production — see Master Plan §1.4,
-20260714070000_fix_duplicate_notifications.sql) now calls one of the
-functions below instead.
+Every module calls one of the functions below instead of inserting directly into
+`notifications` or calling `push_service` ad hoc, ensuring consistent in-app +
+SSE + FCM push delivery after DB commit.
 """
 import uuid
 from collections.abc import Iterable
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
+from app.core.dependencies import role_has_permission
+from app.core.exceptions import ForbiddenError
 from app.models.enums import NotificationType, UserRole, UserStatus
 from app.models.ledger import Notification
 from app.models.user import User
-from app.services import event_service, push_service
+from app.services import event_service, push_service, region_scope
+
+ADMIN_ALERTS_CHANNEL_ID = "agriflow_alerts"
+
+
+def _build_push_spec(
+    *,
+    note: Notification,
+    title: str,
+    message: str,
+    type_: NotificationType,
+    reference_type: str | None,
+    reference_id: uuid.UUID | None,
+) -> push_service.Push:
+    is_bank_change = reference_type == "bank_change_request"
+    ref_id_str = str(reference_id) if reference_id else ""
+    event_key = (
+        f"bank_change_request:{ref_id_str}"
+        if is_bank_change and ref_id_str
+        else f"notification:{note.id}"
+    )
+
+    data: dict[str, str] = {
+        "notification_id": str(note.id),
+        "type": type_.value,
+        "reference_type": reference_type or "",
+        "reference_id": ref_id_str,
+        "event_key": event_key,
+    }
+    if is_bank_change:
+        data.update(
+            {
+                "event_type": "bank_change_request",
+                "request_id": ref_id_str,
+                "action_label": "Review request",
+                "channel_id": ADMIN_ALERTS_CHANNEL_ID,
+                "route": "/bank-change-requests",
+                "title": title,
+                "body": message,
+            }
+        )
+
+    return push_service.Push(
+        user_id=note.user_id,
+        title=title,
+        body=message,
+        data=data,
+        event_key=event_key,
+        channel_id=ADMIN_ALERTS_CHANNEL_ID if is_bank_change else "high_importance_channel",
+        data_only=is_bank_change,
+    )
 
 
 async def notify_user(
@@ -41,49 +92,40 @@ async def notify_user(
     await db.flush()
     push_service.enqueue(
         db,
-        push_service.Push(
-            user_id=user_id,
+        _build_push_spec(
+            note=note,
             title=title,
-            body=message,
-            data={
-                "notification_id": str(note.id),
-                "type": type_.value,
-                "reference_type": reference_type or "",
-                "reference_id": str(reference_id) if reference_id else "",
-            },
+            message=message,
+            type_=type_,
+            reference_type=reference_type,
+            reference_id=reference_id,
         ),
     )
     await event_service.publish_to_user(
         user_id,
         event_service.EVENT_NOTIFICATION,
-        {"id": str(note.id), "title": title, "message": message, "type": type_.value},
+        {
+            "id": str(note.id),
+            "title": title,
+            "message": message,
+            "type": type_.value,
+            "reference_type": reference_type,
+            "reference_id": str(reference_id) if reference_id else None,
+        },
     )
     return note
 
 
-async def notify_roles(
+async def _fanout_to_user_ids(
     db: AsyncSession,
     *,
-    roles: list[UserRole],
+    user_ids: list[uuid.UUID],
     title: str,
     message: str,
     type_: NotificationType = NotificationType.INFO,
     reference_type: str | None = None,
     reference_id: uuid.UUID | None = None,
-    exclude_user_ids: Iterable[uuid.UUID] | None = None,
 ) -> list[Notification]:
-    """Fan-out to every active user with one of the given roles — e.g.
-    notify every manager + super_admin when a farmer requests a bank
-    change (ports the verified fan-out in
-    agriflow-web/supabase/functions/farmer-api requestBankChange)."""
-    excluded = set(exclude_user_ids or ())
-    result = await db.execute(
-        select(User.id).where(
-            User.role.in_(roles),
-            User.status == UserStatus.ACTIVE,
-        )
-    )
-    user_ids = [row[0] for row in result.all() if row[0] not in excluded]
     if not user_ids:
         return []
     notes = [
@@ -102,24 +144,128 @@ async def notify_roles(
     for note in notes:
         push_service.enqueue(
             db,
-            push_service.Push(
-                user_id=note.user_id,
+            _build_push_spec(
+                note=note,
                 title=title,
-                body=message,
-                data={
-                    "notification_id": str(note.id),
-                    "type": type_.value,
-                    "reference_type": reference_type or "",
-                    "reference_id": str(reference_id) if reference_id else "",
-                },
+                message=message,
+                type_=type_,
+                reference_type=reference_type,
+                reference_id=reference_id,
             ),
         )
         await event_service.publish_to_user(
             note.user_id,
             event_service.EVENT_NOTIFICATION,
-            {"id": str(note.id), "title": title, "message": message, "type": type_.value},
+            {
+                "id": str(note.id),
+                "title": title,
+                "message": message,
+                "type": type_.value,
+                "reference_type": reference_type,
+                "reference_id": str(reference_id) if reference_id else None,
+            },
         )
     return notes
+
+
+async def notify_roles(
+    db: AsyncSession,
+    *,
+    roles: list[UserRole],
+    title: str,
+    message: str,
+    type_: NotificationType = NotificationType.INFO,
+    reference_type: str | None = None,
+    reference_id: uuid.UUID | None = None,
+    exclude_user_ids: Iterable[uuid.UUID] | None = None,
+) -> list[Notification]:
+    """Fan-out to every active user with one of the given roles."""
+    excluded = set(exclude_user_ids or ())
+    result = await db.execute(
+        select(User.id).where(
+            User.role.in_(roles),
+            User.status == UserStatus.ACTIVE,
+        )
+    )
+    user_ids = [row[0] for row in result.all() if row[0] not in excluded]
+    return await _fanout_to_user_ids(
+        db,
+        user_ids=user_ids,
+        title=title,
+        message=message,
+        type_=type_,
+        reference_type=reference_type,
+        reference_id=reference_id,
+    )
+
+
+async def resolve_eligible_users_for_permission(
+    db: AsyncSession,
+    *,
+    permission: str,
+    farmer_id: uuid.UUID | None = None,
+    exclude_user_ids: Iterable[uuid.UUID] | None = None,
+) -> list[uuid.UUID]:
+    """Resolve active users permitted to act on `permission` and scoped to `farmer_id`."""
+    allowed_roles = [role for role in UserRole if role_has_permission(role, permission)]
+    if not allowed_roles:
+        return []
+
+    excluded = set(exclude_user_ids or ())
+    candidates = (
+        await db.execute(
+            select(User)
+            .where(
+                User.role.in_(allowed_roles),
+                User.status == UserStatus.ACTIVE,
+            )
+            .options(selectinload(User.staff_profile))
+        )
+    ).scalars().all()
+
+    eligible_ids: list[uuid.UUID] = []
+    for candidate in candidates:
+        if candidate.id in excluded:
+            continue
+        if farmer_id is not None:
+            try:
+                await region_scope.ensure_farmer_in_actor_region(
+                    db, actor=candidate, farmer_id=farmer_id
+                )
+            except ForbiddenError:
+                continue
+        eligible_ids.append(candidate.id)
+    return eligible_ids
+
+
+async def notify_permission(
+    db: AsyncSession,
+    *,
+    permission: str,
+    title: str,
+    message: str,
+    farmer_id: uuid.UUID | None = None,
+    type_: NotificationType = NotificationType.INFO,
+    reference_type: str | None = None,
+    reference_id: uuid.UUID | None = None,
+    exclude_user_ids: Iterable[uuid.UUID] | None = None,
+) -> list[Notification]:
+    """Fan-out notifications only to active, scope-eligible holders of `permission`."""
+    user_ids = await resolve_eligible_users_for_permission(
+        db,
+        permission=permission,
+        farmer_id=farmer_id,
+        exclude_user_ids=exclude_user_ids,
+    )
+    return await _fanout_to_user_ids(
+        db,
+        user_ids=user_ids,
+        title=title,
+        message=message,
+        type_=type_,
+        reference_type=reference_type,
+        reference_id=reference_id,
+    )
 
 
 async def notify_super_admins(

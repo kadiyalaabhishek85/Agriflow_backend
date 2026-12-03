@@ -19,7 +19,8 @@ async def generate_farmer_code(db: AsyncSession, *, year: int | None = None) -> 
 
     yr = year or datetime.now(timezone.utc).year
     try:
-        seq_val = (await db.execute(text("SELECT nextval('farmer_code_seq')"))).scalar_one()
+        async with db.begin_nested():
+            seq_val = (await db.execute(text("SELECT nextval('farmer_code_seq')"))).scalar_one()
     except Exception:
         existing_count = (await db.execute(select(func.count()).select_from(FarmerProfile))).scalar_one()
         seq_val = int(existing_count) + 1
@@ -108,14 +109,16 @@ async def request_bank_change(
     db.add(req)
     await db.flush()
 
-    await notification_service.notify_roles(
+    await notification_service.notify_permission(
         db,
-        roles=[UserRole.SUPER_ADMIN],
-        title="New bank change request",
-        message=f"{farmer.name} requested a bank detail change.",
+        permission="bank_change.review",
+        farmer_id=farmer.id,
+        title="Bank details update request",
+        message="A farmer submitted a request. Review it in AgriFlow.",
         type_=NotificationType.INFO,
         reference_type="bank_change_request",
         reference_id=req.id,
+        exclude_user_ids=[farmer.id],
     )
     await audit_service.record(
         db, actor_id=farmer.id, action="bank_change.request", entity_type="bank_change_request", entity_id=req.id
@@ -372,6 +375,15 @@ async def update_farmer_by_admin(
     await db.flush()
     await db.refresh(farmer, ["farmer_profile"])
     return farmer
+
+
+async def get_bank_change_request(
+    db: AsyncSession, *, request_id: uuid.UUID
+) -> BankChangeRequest:
+    req = await db.get(BankChangeRequest, request_id)
+    if req is None:
+        raise NotFoundError("Bank change request not found")
+    return req
 
 
 async def list_bank_change_requests(

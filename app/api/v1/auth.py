@@ -1,6 +1,6 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Body, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -13,6 +13,7 @@ from app.schemas.auth import (
     ForgotPasswordResetRequest,
     ForgotPasswordStartRequest,
     LoginRequest,
+    LogoutRequest,
     NotificationPreferencesPublic,
     NotificationPreferencesUpdate,
     OtpIssueResponse,
@@ -25,7 +26,7 @@ from app.schemas.auth import (
     UserPublic,
 )
 from app.schemas.common import MessageResponse, SuccessResponse
-from app.services import auth_service, otp_service, sms_service
+from app.services import auth_service, otp_service, push_service, sms_service
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -66,7 +67,13 @@ async def refresh(body: RefreshRequest, db: Annotated[AsyncSession, Depends(get_
 
 
 @router.post("/logout", response_model=MessageResponse)
-async def logout(user: CurrentUser, db: Annotated[AsyncSession, Depends(get_db)]):
+async def logout(
+    user: CurrentUser,
+    db: Annotated[AsyncSession, Depends(get_db)],
+    body: LogoutRequest | None = Body(default=None),
+):
+    if body and body.fcm_token:
+        await push_service.unregister_token(db, user_id=user.id, fcm_token=body.fcm_token)
     await auth_service.logout_user(db, user=user)
     return MessageResponse(message="Logged out")
 

@@ -1,17 +1,18 @@
 """
-Firebase Cloud Messaging for the farmer Android app.
+Firebase Cloud Messaging for AgriFlow Android apps (Farmer & Admin).
 
 Pushes are queued on the SQLAlchemy session by notification_service and
 only dispatched after the request's transaction commits
-(app.core.database.get_db). A push for an order that then rolled back —
-say, one that failed its stock check — would tell the farmer something
-that never happened.
+(app.core.database.get_db). A push for an event that then rolled back
+is discarded so clients never receive alerts for unsaved actions.
 
-Credentials come from, in order: FIREBASE_CREDENTIALS_JSON (the
-service-account JSON itself, convenient for Render environment
-variables), FIREBASE_CREDENTIALS_PATH, or GOOGLE_APPLICATION_CREDENTIALS
-(a mounted secret file). With none set, push is disabled and in-app
-notifications keep working unchanged.
+Delivery is deduplicated per (event_key, fcm_token), retries transient FCM
+errors with bounded backoff, prunes invalid tokens, and never fails or
+rolls back the originating request if FCM delivery errors occur.
+
+Credentials come from, in order: FIREBASE_CREDENTIALS_JSON (service-account
+JSON string), FIREBASE_CREDENTIALS_PATH, or GOOGLE_APPLICATION_CREDENTIALS.
+With none set, push is disabled and in-app notifications keep working.
 """
 from __future__ import annotations
 
@@ -22,6 +23,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 
 from sqlalchemy import delete, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -30,6 +32,13 @@ from app.core.logging import get_logger
 logger = get_logger(__name__)
 
 SESSION_QUEUE_KEY = "pending_pushes"
+MAX_DELIVERY_ATTEMPTS = 3
+RETRY_BACKOFF_SECONDS: tuple[float, ...] = (0.5, 1.5)
+PERMANENT_TOKEN_ERROR_TYPES = frozenset({
+    "UnregisteredError",
+    "SenderIdMismatchError",
+    "InvalidArgumentError",
+})
 
 _background: set[asyncio.Task] = set()
 
@@ -40,6 +49,9 @@ class Push:
     title: str
     body: str
     data: dict[str, str]
+    event_key: str | None = None
+    channel_id: str = "high_importance_channel"
+    data_only: bool = False
 
 
 def enqueue(db: AsyncSession, push: Push) -> None:
@@ -58,13 +70,13 @@ def _credential_source() -> dict | str | None:
     raw = settings.FIREBASE_CREDENTIALS_JSON
     if raw and raw.strip():
         raw_str = raw.strip()
-        # Handle wrapped single or double quotes from environment
-        if (raw_str.startswith("'") and raw_str.endswith("'")) or (raw_str.startswith('"') and raw_str.endswith('"')):
+        if (raw_str.startswith("'") and raw_str.endswith("'")) or (
+            raw_str.startswith('"') and raw_str.endswith('"')
+        ):
             raw_str = raw_str[1:-1].strip()
         try:
             parsed = json.loads(raw_str)
             if isinstance(parsed, dict) and "private_key" in parsed:
-                # Normalize newlines in private key
                 parsed["private_key"] = parsed["private_key"].replace("\\n", "\n")
             return parsed
         except Exception as e:
@@ -109,39 +121,24 @@ def is_enabled() -> bool:
         return False
 
 
-def _send_blocking(tokens: list[str], push: Push) -> list[str]:
-    """Returns the tokens FCM reported as permanently invalid."""
-    import warnings
-
-    from firebase_admin import messaging
-
-    with warnings.catch_warnings():
-        warnings.filterwarnings("ignore", message="MulticastMessage.tokens is deprecated")
-        message = _multicast(messaging, tokens, push)
-    response = messaging.send_each_for_multicast(message, app=_firebase_app())
-    logger.info(
-        "fcm_send_response",
-        success_count=response.success_count,
-        failure_count=response.failure_count,
-        token_count=len(tokens),
-    )
-    for idx, resp in enumerate(response.responses):
-        if not resp.success:
-            logger.warning(
-                "fcm_single_token_error",
-                index=idx,
-                error=str(resp.exception),
-                error_type=type(resp.exception).__name__,
-            )
-    return _dead_tokens(tokens, response)
-
-
 def _multicast(messaging, tokens: list[str], push: Push):
-    """`tokens` are FCM registration tokens — what Flutter's
-    FirebaseMessaging.getToken() returns."""
+    """Build FCM MulticastMessage.
+
+    When `push.data_only` is True (used for AgriFlow Admin notifications that
+    need custom native Android notification channels, leaf icon, and the
+    'Review request' action button in foreground, background, and terminated
+    states), omit the top-level `notification` block so the OS does not post a
+    plain duplicate tray banner alongside the custom notification.
+    """
     data_dict = {k: str(v) for k, v in push.data.items()}
     data_dict.setdefault("title", push.title)
     data_dict.setdefault("body", push.body)
+    if push.data_only:
+        return messaging.MulticastMessage(
+            tokens=tokens,
+            data=data_dict,
+            android=messaging.AndroidConfig(priority="high"),
+        )
     return messaging.MulticastMessage(
         tokens=tokens,
         notification=messaging.Notification(title=push.title, body=push.body),
@@ -149,7 +146,7 @@ def _multicast(messaging, tokens: list[str], push: Push):
         android=messaging.AndroidConfig(
             priority="high",
             notification=messaging.AndroidNotification(
-                channel_id="high_importance_channel",
+                channel_id=push.channel_id or "high_importance_channel",
                 priority="high",
                 default_sound=True,
                 default_vibrate_timings=True,
@@ -162,38 +159,244 @@ def _multicast(messaging, tokens: list[str], push: Push):
 def _dead_tokens(tokens: list[str], response) -> list[str]:
     dead = []
     for token, result in zip(tokens, response.responses, strict=False):
-        if not result.success and type(result.exception).__name__ in {
-            "UnregisteredError",
-            "SenderIdMismatchError",
-        }:
+        if not result.success and type(result.exception).__name__ in PERMANENT_TOKEN_ERROR_TYPES:
             dead.append(token)
     return dead
 
 
-async def _deliver(pushes: list[Push]) -> None:
-    from app.core.database import session_scope
+def _send_batch_blocking(
+    tokens: list[str], push: Push
+) -> tuple[list[str], list[str], dict[str, str]]:
+    """Send FCM multicast batch once and classify token outcomes.
+
+    Returns (sent_tokens, invalid_tokens, transient_errors_by_token).
+    """
+    import warnings
+
+    from firebase_admin import messaging
+
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message="MulticastMessage.tokens is deprecated")
+        message = _multicast(messaging, tokens, push)
+
+    response = messaging.send_each_for_multicast(message, app=_firebase_app())
+    logger.info(
+        "fcm_send_response",
+        success_count=response.success_count,
+        failure_count=response.failure_count,
+        token_count=len(tokens),
+        event_type=push.data.get("event_type") or push.data.get("reference_type") or "",
+    )
+
+    sent: list[str] = []
+    invalid: list[str] = []
+    transient: dict[str, str] = {}
+
+    for idx, (token, resp) in enumerate(zip(tokens, response.responses, strict=False)):
+        if resp.success:
+            sent.append(token)
+            continue
+        exc = resp.exception
+        exc_type = type(exc).__name__
+        exc_msg = str(exc)
+        logger.warning(
+            "fcm_single_token_error",
+            index=idx,
+            error=exc_msg,
+            error_type=exc_type,
+        )
+        if exc_type in PERMANENT_TOKEN_ERROR_TYPES:
+            invalid.append(token)
+        else:
+            transient[token] = f"{exc_type}: {exc_msg}"
+
+    return sent, invalid, transient
+
+
+def _send_blocking(tokens: list[str], push: Push) -> list[str]:
+    """Returns the tokens FCM reported as permanently invalid."""
+    _, invalid, _ = _send_batch_blocking(tokens, push)
+    return invalid
+
+
+def _effective_event_key(push: Push) -> str:
+    if push.event_key and push.event_key.strip():
+        return push.event_key.strip()
+    if push.data.get("event_key"):
+        return str(push.data["event_key"])
+    ref_type = push.data.get("reference_type") or push.data.get("event_type")
+    ref_id = push.data.get("request_id") or push.data.get("reference_id")
+    if ref_type and ref_id:
+        return f"{ref_type}:{ref_id}"
+    if push.data.get("notification_id"):
+        return f"notification:{push.data['notification_id']}"
+    return f"push:{uuid.uuid4()}"
+
+
+async def _claim_tokens_for_event(
+    db: AsyncSession,
+    *,
+    push: Push,
+    event_key: str,
+    event_type: str,
+    tokens: list[str],
+) -> list[str]:
+    """Deduplicate by (event_key, fcm_token) and return eligible tokens."""
+    from app.models.user import PushDelivery
+
+    if not tokens:
+        return []
+
+    unique_tokens = list(dict.fromkeys(tokens))
+    values = [
+        {
+            "id": uuid.uuid4(),
+            "event_key": event_key,
+            "event_type": event_type,
+            "user_id": push.user_id,
+            "fcm_token": token,
+            "status": "pending",
+            "attempts": 0,
+        }
+        for token in unique_tokens
+    ]
+    await db.execute(
+        pg_insert(PushDelivery)
+        .values(values)
+        .on_conflict_do_nothing(index_elements=["event_key", "fcm_token"])
+    )
+
+    existing_rows = (
+        await db.execute(
+            select(PushDelivery).where(
+                PushDelivery.event_key == event_key,
+                PushDelivery.fcm_token.in_(unique_tokens),
+            )
+        )
+    ).scalars().all()
+    by_token = {row.fcm_token: row for row in existing_rows}
+    return [
+        t
+        for t in unique_tokens
+        if t in by_token and by_token[t].status not in ("sent", "invalid_token")
+    ]
+
+
+async def _record_attempt_outcomes(
+    db: AsyncSession,
+    *,
+    event_key: str,
+    sent: list[str],
+    invalid: list[str],
+    transient: dict[str, str],
+) -> None:
+    from app.models.user import FcmDeviceToken, PushDelivery
+
+    affected = set(sent) | set(invalid) | set(transient.keys())
+    if not affected:
+        return
+
+    rows = (
+        await db.execute(
+            select(PushDelivery).where(
+                PushDelivery.event_key == event_key,
+                PushDelivery.fcm_token.in_(affected),
+            )
+        )
+    ).scalars().all()
+    for row in rows:
+        row.attempts += 1
+        if row.fcm_token in sent:
+            row.status = "sent"
+            row.last_error = None
+        elif row.fcm_token in invalid:
+            row.status = "invalid_token"
+            row.last_error = "Invalid or unregistered FCM token"
+        elif row.fcm_token in transient:
+            row.status = "failed"
+            row.last_error = transient[row.fcm_token][:500]
+
+    if invalid:
+        logger.info("fcm_removing_dead_tokens", dead_count=len(invalid))
+        await db.execute(delete(FcmDeviceToken).where(FcmDeviceToken.fcm_token.in_(invalid)))
+    await db.flush()
+
+
+async def _deliver_one_push(db: AsyncSession, push: Push) -> None:
     from app.models.user import FcmDeviceToken
 
+    event_key = _effective_event_key(push)
+    event_type = push.data.get("event_type") or push.data.get("reference_type") or "generic"
+
+    rows = await db.execute(
+        select(FcmDeviceToken.fcm_token).where(FcmDeviceToken.user_id == push.user_id)
+    )
+    tokens = [r[0] for r in rows.all()]
+    logger.info(
+        "fcm_dispatch_attempt",
+        user_id=str(push.user_id),
+        token_count=len(tokens),
+        event_key=event_key,
+        title=push.title,
+    )
+    if not tokens:
+        return
+
+    pending_tokens = await _claim_tokens_for_event(
+        db,
+        push=push,
+        event_key=event_key,
+        event_type=event_type,
+        tokens=tokens,
+    )
+    if not pending_tokens:
+        logger.info("fcm_deduplicated_skip", user_id=str(push.user_id), event_key=event_key)
+        return
+
+    remaining = list(pending_tokens)
+    for attempt in range(MAX_DELIVERY_ATTEMPTS):
+        try:
+            sent, invalid, transient = await asyncio.to_thread(_send_batch_blocking, remaining, push)
+        except Exception as exc:
+            sent = []
+            invalid = []
+            transient = {t: f"{type(exc).__name__}: {exc}" for t in remaining}
+            logger.warning(
+                "fcm_batch_exception",
+                attempt=attempt + 1,
+                error=str(exc),
+                event_key=event_key,
+            )
+
+        await _record_attempt_outcomes(
+            db,
+            event_key=event_key,
+            sent=sent,
+            invalid=invalid,
+            transient=transient,
+        )
+
+        if not transient or attempt + 1 >= MAX_DELIVERY_ATTEMPTS:
+            break
+
+        remaining = list(transient.keys())
+        delay = RETRY_BACKOFF_SECONDS[min(attempt, len(RETRY_BACKOFF_SECONDS) - 1)]
+        if delay > 0:
+            await asyncio.sleep(delay)
+
+
+async def _deliver(pushes: list[Push]) -> None:
+    from app.core.database import session_scope
+
+    seen_batch: set[tuple[uuid.UUID, str]] = set()
     try:
         async with session_scope() as db:
             for push in pushes:
-                rows = await db.execute(
-                    select(FcmDeviceToken.fcm_token).where(FcmDeviceToken.user_id == push.user_id)
-                )
-                tokens = [r[0] for r in rows.all()]
-                logger.info(
-                    "fcm_dispatch_attempt",
-                    user_id=str(push.user_id),
-                    token_count=len(tokens),
-                    title=push.title,
-                )
-                if not tokens:
-                    logger.warning("fcm_no_tokens_found_for_user", user_id=str(push.user_id))
+                dedup_pair = (push.user_id, _effective_event_key(push))
+                if dedup_pair in seen_batch:
                     continue
-                dead = await asyncio.to_thread(_send_blocking, tokens, push)
-                if dead:
-                    logger.info("fcm_removing_dead_tokens", dead_count=len(dead))
-                    await db.execute(delete(FcmDeviceToken).where(FcmDeviceToken.fcm_token.in_(dead)))
+                seen_batch.add(dedup_pair)
+                await _deliver_one_push(db, push)
     except Exception as exc:
         logger.error("fcm_delivery_failed", error=str(exc), count=len(pushes))
 
@@ -207,9 +410,11 @@ def dispatch_after_commit(pushes: list[Push]) -> None:
     task.add_done_callback(_background.discard)
 
 
-async def register_token(db: AsyncSession, *, user_id: uuid.UUID, fcm_token: str, device_type: str) -> None:
-    """A token identifies a device, not a user: if the phone changes hands
-    (another farmer logs in on it), the token moves to the new user."""
+async def register_token(
+    db: AsyncSession, *, user_id: uuid.UUID, fcm_token: str, device_type: str
+) -> None:
+    """A token identifies a device, not a user: if another account logs in
+    on the same phone, the token is reassigned to the new user."""
     from app.models.user import FcmDeviceToken
 
     existing = (
@@ -223,14 +428,15 @@ async def register_token(db: AsyncSession, *, user_id: uuid.UUID, fcm_token: str
     await db.flush()
 
 
-async def unregister_token(db: AsyncSession, *, user_id: uuid.UUID, fcm_token: str) -> None:
+async def unregister_token(
+    db: AsyncSession, *, user_id: uuid.UUID, fcm_token: str | None = None
+) -> None:
     from app.models.user import FcmDeviceToken
 
-    await db.execute(
-        delete(FcmDeviceToken).where(
-            FcmDeviceToken.fcm_token == fcm_token, FcmDeviceToken.user_id == user_id
-        )
-    )
+    stmt = delete(FcmDeviceToken).where(FcmDeviceToken.user_id == user_id)
+    if fcm_token:
+        stmt = stmt.where(FcmDeviceToken.fcm_token == fcm_token)
+    await db.execute(stmt)
     await db.flush()
 
 

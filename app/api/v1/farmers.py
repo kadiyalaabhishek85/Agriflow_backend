@@ -83,6 +83,16 @@ async def list_bank_change_requests(
     )
 
 
+@router.get("/bank-change-requests/{request_id}", response_model=SuccessResponse[BankChangeRequestPublic])
+async def get_bank_change_request(
+    request_id: uuid.UUID,
+    _: Annotated[object, Depends(require_permission("bank_change.review"))],
+    db: Annotated[AsyncSession, Depends(get_db)],
+):
+    req = await farmer_service.get_bank_change_request(db, request_id=request_id)
+    return SuccessResponse(data=BankChangeRequestPublic.model_validate(req))
+
+
 @router.patch("/bank-change-requests/{request_id}", response_model=SuccessResponse[BankChangeRequestPublic])
 async def review_bank_change(
     request_id: uuid.UUID,

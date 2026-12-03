@@ -78,6 +78,13 @@ ENDPOINTS: list[tuple[str, str, set[str], dict | None]] = [
     ("GET", "/api/v1/notifications/unread-count", set(ALL_ROLES), None),
     ("PATCH", "/api/v1/notifications/read-all", set(ALL_ROLES), None),
     ("PATCH", f"/api/v1/notifications/{_ID}/read", set(ALL_ROLES), None),
+    (
+        "POST",
+        "/api/v1/notifications/fcm-token",
+        set(ALL_ROLES),
+        {"fcm_token": "fcm-rbac-sample-token-1234567890", "device_type": "android"},
+    ),
+    ("DELETE", "/api/v1/notifications/fcm-token", set(ALL_ROLES), None),
     ("POST", "/api/v1/events/ticket", set(ALL_ROLES), None),
     ("POST", "/api/v1/uploads/presign", set(ALL_ROLES), None),
     ("POST", "/api/v1/uploads", set(ALL_ROLES), None),
@@ -257,6 +264,7 @@ ENDPOINTS: list[tuple[str, str, set[str], dict | None]] = [
         {"new_password": "brandnewpass123"},
     ),
     ("GET", "/api/v1/farmers/bank-change-requests", {SUPER_ADMIN}, None),
+    ("GET", f"/api/v1/farmers/bank-change-requests/{_ID}", {SUPER_ADMIN}, None),
     ("GET", f"/api/v1/farmers/{_ID}/bank-details", {SUPER_ADMIN}, None),
     (
         "PATCH",

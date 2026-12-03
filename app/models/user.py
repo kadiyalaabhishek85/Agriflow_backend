@@ -12,7 +12,7 @@ verified complete.
 import uuid
 from datetime import date, datetime
 
-from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Index, Integer, Numeric, String, Text
+from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Index, Integer, Numeric, String, Text, UniqueConstraint
 from sqlalchemy import Enum as SAEnum
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -186,3 +186,23 @@ class FcmDeviceToken(Base, UUIDPKMixin, TimestampMixin):
     )
     fcm_token: Mapped[str] = mapped_column(Text, unique=True, nullable=False)
     device_type: Mapped[str] = mapped_column(String(20), default="android", nullable=False)
+
+
+class PushDelivery(Base, UUIDPKMixin, TimestampMixin):
+    """Tracks per-(event, device) FCM delivery attempts for deduplication and retry."""
+
+    __tablename__ = "push_deliveries"
+    __table_args__ = (
+        UniqueConstraint("event_key", "fcm_token", name="uq_push_deliveries_event_token"),
+        Index("ix_push_deliveries_status_updated", "status", "updated_at"),
+    )
+
+    event_key: Mapped[str] = mapped_column(String(180), nullable=False, index=True)
+    event_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    fcm_token: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(String(24), default="pending", nullable=False)
+    attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
