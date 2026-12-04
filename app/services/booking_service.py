@@ -460,6 +460,15 @@ async def create_warehouse(
     )
     db.add(warehouse)
     await db.flush()
+    await notification_service.notify_super_admins(
+        db,
+        actor=actor,
+        title="New warehouse created",
+        message=f"{actor.name} created warehouse '{warehouse.name}' ({total_capacity_kg} kg).",
+        type_=NotificationType.INFO,
+        reference_type="warehouse",
+        reference_id=warehouse.id,
+    )
     await audit_service.record(
         db, actor_id=actor.id, action="warehouse.create", entity_type="warehouse", entity_id=warehouse.id,
         new_value={"name": name, "total_capacity_kg": str(total_capacity_kg)},
@@ -562,6 +571,15 @@ async def delete_warehouse(db: AsyncSession, *, actor: User, warehouse_id: uuid.
         )
     ).scalar_one()
 
+    await notification_service.notify_super_admins(
+        db,
+        actor=actor,
+        title="Warehouse deleted",
+        message=f"{actor.name} removed warehouse '{warehouse.name}'.",
+        type_=NotificationType.WARNING,
+        reference_type="warehouse",
+        reference_id=warehouse.id,
+    )
     await audit_service.record(
         db, actor_id=actor.id, action="warehouse.delete", entity_type="warehouse", entity_id=warehouse.id
     )

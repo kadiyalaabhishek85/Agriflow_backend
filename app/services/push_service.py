@@ -440,7 +440,12 @@ async def unregister_token(
     await db.flush()
 
 
-async def send_test_push(db: AsyncSession, *, user_id: uuid.UUID) -> dict:
+async def send_test_push(
+    db: AsyncSession,
+    *,
+    user_id: uuid.UUID,
+    channel_id: str = "high_importance_channel",
+) -> dict:
     """Diagnostic tool: sends an immediate FCM test push to the user's active device tokens."""
     from app.models.user import FcmDeviceToken
 
@@ -472,10 +477,12 @@ async def send_test_push(db: AsyncSession, *, user_id: uuid.UUID) -> dict:
         user_id=user_id,
         title="FCM Diagnostic Test",
         body="Real backend-to-device FCM delivery verified successfully.",
+        channel_id=channel_id,
         data={
             "notification_id": str(uuid.uuid4()),
             "type": "diagnostic",
             "reference_type": "diagnostic",
+            "channel_id": channel_id,
             "route": "/notifications",
             "title": "FCM Diagnostic Test",
             "body": "Real backend-to-device FCM delivery verified successfully.",

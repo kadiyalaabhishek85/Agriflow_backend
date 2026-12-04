@@ -18,9 +18,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.core.exceptions import NotFoundError
 from app.integrations import storage
-from app.models.enums import DocumentType, UserRole
+from app.models.enums import DocumentType, NotificationType, UserRole
 from app.models.user import FarmerDocument, FarmerProfile, User
-from app.services import audit_service
+from app.services import audit_service, notification_service
 
 IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp"}
 DOCUMENT_TYPES = {"image/jpeg", "image/png", "image/webp", "application/pdf"}
@@ -83,6 +83,26 @@ async def upload_document(
         db, actor_id=(actor or farmer).id, action="document.upload", entity_type="farmer_document",
         entity_id=document.id, new_value={"document_type": doc_type.value, "farmer_id": str(farmer.id)},
     )
+    if actor is None or actor.id == farmer.id:
+        await notification_service.notify_roles(
+            db,
+            roles=[UserRole.MANAGER, UserRole.SUPER_ADMIN],
+            title="Farmer document uploaded",
+            message=f"{farmer.name} uploaded a {doc_type.value.upper()} document.",
+            type_=NotificationType.INFO,
+            reference_type="user",
+            reference_id=farmer.id,
+        )
+    else:
+        await notification_service.notify_super_admins(
+            db,
+            actor=actor,
+            title="Farmer document uploaded",
+            message=f"{actor.name} uploaded a {doc_type.value.upper()} document for {farmer.name}.",
+            type_=NotificationType.INFO,
+            reference_type="user",
+            reference_id=farmer.id,
+        )
     return document, storage.read_url(stored["object_path"])
 
 

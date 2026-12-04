@@ -10,11 +10,12 @@ from app.core.database import get_db
 from app.core.dependencies import Pagination, require_farmer
 from app.core.exceptions import ConflictError, NotFoundError
 from app.core.security import encrypt_aadhaar
+from app.models.enums import NotificationType, UserRole
 from app.models.ledger import BankChangeRequest
 from app.models.user import FarmerProfile, User
 from app.schemas import farmer_app as s
 from app.schemas.common import PaginatedResponse, SuccessResponse
-from app.services import audit_service, farmer_service
+from app.services import audit_service, farmer_service, notification_service
 
 router = APIRouter(prefix="/profile", tags=["farmer · profile"])
 
@@ -78,6 +79,16 @@ async def update_profile(
         setattr(farmer if field in USER_FIELDS else profile, field, value)
         audit_safe[field] = "[REDACTED]" if field == "aadhaar_number" else str(value)
     await db.flush()
+    if audit_safe:
+        await notification_service.notify_roles(
+            db,
+            roles=[UserRole.MANAGER, UserRole.SUPER_ADMIN],
+            title="Farmer profile updated",
+            message=f"{farmer.name} updated their profile details.",
+            type_=NotificationType.INFO,
+            reference_type="user",
+            reference_id=farmer.id,
+        )
     await audit_service.record(
         db, actor_id=farmer.id, action="profile.update", entity_type="user", entity_id=farmer.id,
         new_value=audit_safe,

@@ -100,3 +100,17 @@ async def unregister_fcm_token(
     token = (body.fcm_token if body and body.fcm_token else None) or fcm_token
     await push_service.unregister_token(db, user_id=user.id, fcm_token=token)
     return MessageResponse(message="Device unregistered from push notifications")
+
+
+@router.post("/test-fcm", response_model=SuccessResponse[dict])
+async def trigger_admin_test_fcm(
+    user: Annotated[User, Depends(require_permission("notification.read.own"))],
+    db: Annotated[AsyncSession, Depends(get_db)],
+):
+    """Verify Firebase credentials from .env and send a live diagnostic push to this device."""
+    result = await push_service.send_test_push(
+        db,
+        user_id=user.id,
+        channel_id="agriflow_alerts",
+    )
+    return SuccessResponse(data=result, message="FCM diagnostic executed")

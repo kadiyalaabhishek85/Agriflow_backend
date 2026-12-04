@@ -489,6 +489,15 @@ async def update_own_crop(db: AsyncSession, *, farmer: User, crop_id: uuid.UUID,
     new_val = {k: str(v) for k, v in updates.items()}
     if farmer_comment:
         new_val["farmer_comment"] = farmer_comment
+    await notification_service.notify_roles(
+        db,
+        roles=[UserRole.MANAGER, UserRole.SUPER_ADMIN],
+        title="Farmer crop updated",
+        message=f"{farmer.name} updated crop {crop.crop_name or crop.crop_type}.",
+        type_=NotificationType.INFO,
+        reference_type="crop",
+        reference_id=crop.id,
+    )
     await audit_service.record(
         db,
         actor_id=farmer.id,
@@ -517,6 +526,15 @@ async def delete_own_crop(db: AsyncSession, *, farmer: User, crop_id: uuid.UUID,
     crop = await get_own_crop(db, farmer=farmer, crop_id=crop_id)
     if crop.deleted_at is None:
         crop.deleted_at = datetime.now(timezone.utc)
+        await notification_service.notify_roles(
+            db,
+            roles=[UserRole.MANAGER, UserRole.SUPER_ADMIN],
+            title="Farmer crop closed",
+            message=f"{farmer.name} closed crop {crop.crop_name or crop.crop_type}.",
+            type_=NotificationType.WARNING,
+            reference_type="crop",
+            reference_id=crop.id,
+        )
         await audit_service.record(
             db,
             actor_id=farmer.id,

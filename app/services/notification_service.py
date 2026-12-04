@@ -30,8 +30,10 @@ def _build_push_spec(
     type_: NotificationType,
     reference_type: str | None,
     reference_id: uuid.UUID | None,
+    is_staff: bool = False,
 ) -> push_service.Push:
     is_bank_change = reference_type == "bank_change_request"
+    use_admin_channel = is_bank_change or is_staff
     ref_id_str = str(reference_id) if reference_id else ""
     event_key = (
         f"bank_change_request:{ref_id_str}"
@@ -46,16 +48,23 @@ def _build_push_spec(
         "reference_id": ref_id_str,
         "event_key": event_key,
     }
+    if use_admin_channel:
+        data.update(
+            {
+                "event_type": "bank_change_request"
+                if is_bank_change
+                else (reference_type or "notification"),
+                "channel_id": ADMIN_ALERTS_CHANNEL_ID,
+                "title": title,
+                "body": message,
+            }
+        )
     if is_bank_change:
         data.update(
             {
-                "event_type": "bank_change_request",
                 "request_id": ref_id_str,
                 "action_label": "Review request",
-                "channel_id": ADMIN_ALERTS_CHANNEL_ID,
                 "route": "/bank-change-requests",
-                "title": title,
-                "body": message,
             }
         )
 
@@ -65,7 +74,7 @@ def _build_push_spec(
         body=message,
         data=data,
         event_key=event_key,
-        channel_id=ADMIN_ALERTS_CHANNEL_ID if is_bank_change else "high_importance_channel",
+        channel_id=ADMIN_ALERTS_CHANNEL_ID if use_admin_channel else "high_importance_channel",
         data_only=is_bank_change,
     )
 
@@ -80,6 +89,11 @@ async def notify_user(
     reference_type: str | None = None,
     reference_id: uuid.UUID | None = None,
 ) -> Notification:
+    user_role = (
+        await db.execute(select(User.role).where(User.id == user_id))
+    ).scalar_one_or_none()
+    is_staff = user_role in (UserRole.SUPER_ADMIN, UserRole.MANAGER)
+
     note = Notification(
         user_id=user_id,
         title=title,
@@ -99,6 +113,7 @@ async def notify_user(
             type_=type_,
             reference_type=reference_type,
             reference_id=reference_id,
+            is_staff=is_staff,
         ),
     )
     await event_service.publish_to_user(
@@ -125,9 +140,17 @@ async def _fanout_to_user_ids(
     type_: NotificationType = NotificationType.INFO,
     reference_type: str | None = None,
     reference_id: uuid.UUID | None = None,
+    staff_alert: bool | None = None,
 ) -> list[Notification]:
     if not user_ids:
         return []
+    role_by_user_id: dict[uuid.UUID, UserRole] = {}
+    if staff_alert is None:
+        role_rows = (
+            await db.execute(select(User.id, User.role).where(User.id.in_(user_ids)))
+        ).all()
+        role_by_user_id = {uid: role for uid, role in role_rows}
+
     notes = [
         Notification(
             user_id=uid,
@@ -142,6 +165,11 @@ async def _fanout_to_user_ids(
     db.add_all(notes)
     await db.flush()
     for note in notes:
+        is_staff = (
+            staff_alert
+            if staff_alert is not None
+            else role_by_user_id.get(note.user_id) in (UserRole.SUPER_ADMIN, UserRole.MANAGER)
+        )
         push_service.enqueue(
             db,
             _build_push_spec(
@@ -151,6 +179,7 @@ async def _fanout_to_user_ids(
                 type_=type_,
                 reference_type=reference_type,
                 reference_id=reference_id,
+                is_staff=is_staff,
             ),
         )
         await event_service.publish_to_user(

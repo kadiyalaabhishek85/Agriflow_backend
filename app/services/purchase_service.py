@@ -164,6 +164,15 @@ async def create_seed(db: AsyncSession, *, admin: User, **fields) -> Seed:
             db.add(SeedWarehouse(seed_id=seed.id, warehouse_id=wid))
     await db.flush()
 
+    await notification_service.notify_super_admins(
+        db,
+        actor=admin,
+        title="New seed added",
+        message=f"{admin.name} added seed '{seed.name}'.",
+        type_=NotificationType.INFO,
+        reference_type="seed",
+        reference_id=seed.id,
+    )
     await audit_service.record(db, actor_id=admin.id, action="seed.create", entity_type="seed", entity_id=seed.id)
     if seed.is_active and Decimal(str(seed.stock_kg)) < sms_service.LOW_STOCK_THRESHOLD_KG:
         sms_service.enqueue_low_stock_alert(
@@ -206,6 +215,15 @@ async def update_seed(db: AsyncSession, *, admin: User, seed_id: uuid.UUID, **fi
             if wh and wh.is_active:
                 db.add(SeedWarehouse(seed_id=seed_id, warehouse_id=wid))
 
+    await notification_service.notify_super_admins(
+        db,
+        actor=admin,
+        title="Seed inventory updated",
+        message=f"{admin.name} updated seed '{seed.name}' (stock: {seed.stock_kg} kg).",
+        type_=NotificationType.INFO,
+        reference_type="seed",
+        reference_id=seed.id,
+    )
     await audit_service.record(db, actor_id=admin.id, action="seed.update", entity_type="seed", entity_id=seed.id)
     await db.flush()
     current_stock = Decimal(str(seed.stock_kg))
@@ -223,6 +241,15 @@ async def delete_seed(
     if seed is None:
         raise NotFoundError("Seed not found")
     seed.is_active = False  # soft delete — preserves purchase history integrity
+    await notification_service.notify_super_admins(
+        db,
+        actor=admin,
+        title="Seed removed",
+        message=f"{admin.name} deactivated seed '{seed.name}'.",
+        type_=NotificationType.WARNING,
+        reference_type="seed",
+        reference_id=seed.id,
+    )
     await audit_service.record(
         db,
         actor_id=admin.id,
