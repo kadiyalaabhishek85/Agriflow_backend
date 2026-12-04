@@ -388,14 +388,14 @@ async def purchase_seeds(
         reference_type="seed_purchase",
         reference_id=purchase.id,
     )
-    await notification_service.notify_roles(
+    await notification_service.notify_seed_purchase_reviewers(
         db,
-        roles=[UserRole.MANAGER, UserRole.SUPER_ADMIN],
-        title="New seed purchase order",
-        message=f"{farmer.name} ordered {quantity_kg} kg of {seed.name} (₹{total_amount}).",
-        type_=NotificationType.INFO,
-        reference_type="seed_purchase",
-        reference_id=purchase.id,
+        farmer_id=farmer.id,
+        warehouse_id=warehouse_id,
+        purchase_id=purchase.id,
+        title="New stock purchase",
+        message="A farmer submitted a stock purchase. Review required. Tap to view.",
+        exclude_user_ids=[farmer.id],
     )
 
     # 7. Audit.

@@ -8,6 +8,7 @@ SSE + FCM push delivery after DB commit.
 import uuid
 from collections.abc import Iterable
 
+import structlog
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -17,7 +18,10 @@ from app.core.exceptions import ForbiddenError
 from app.models.enums import NotificationType, UserRole, UserStatus
 from app.models.ledger import Notification
 from app.models.user import User
+from app.models.warehouse import Warehouse
 from app.services import event_service, push_service, region_scope
+
+logger = structlog.get_logger(__name__)
 
 ADMIN_ALERTS_CHANNEL_ID = "agriflow_alerts"
 
@@ -33,11 +37,12 @@ def _build_push_spec(
     is_staff: bool = False,
 ) -> push_service.Push:
     is_bank_change = reference_type == "bank_change_request"
-    use_admin_channel = is_bank_change or is_staff
+    is_seed_purchase = reference_type == "seed_purchase"
+    use_admin_channel = is_bank_change or is_seed_purchase or is_staff
     ref_id_str = str(reference_id) if reference_id else ""
     event_key = (
-        f"bank_change_request:{ref_id_str}"
-        if is_bank_change and ref_id_str
+        f"{reference_type}:{ref_id_str}"
+        if reference_type and ref_id_str
         else f"notification:{note.id}"
     )
 
@@ -51,9 +56,7 @@ def _build_push_spec(
     if use_admin_channel:
         data.update(
             {
-                "event_type": "bank_change_request"
-                if is_bank_change
-                else (reference_type or "notification"),
+                "event_type": reference_type or "notification",
                 "channel_id": ADMIN_ALERTS_CHANNEL_ID,
                 "title": title,
                 "body": message,
@@ -65,6 +68,14 @@ def _build_push_spec(
                 "request_id": ref_id_str,
                 "action_label": "Review request",
                 "route": "/bank-change-requests",
+            }
+        )
+    elif is_seed_purchase:
+        data.update(
+            {
+                "purchase_id": ref_id_str,
+                "review_required": "true",
+                "route": "/seed-purchases",
             }
         )
 
@@ -228,6 +239,127 @@ async def notify_roles(
     )
 
 
+async def resolve_seed_purchase_recipients(
+    db: AsyncSession,
+    *,
+    farmer_id: uuid.UUID,
+    warehouse_id: uuid.UUID | None,
+    exclude_user_ids: Iterable[uuid.UUID] | None = None,
+) -> list[uuid.UUID]:
+    """Resolve authorized admins and the responsible manager for a seed purchase.
+
+    - Authorized admins: active SUPER_ADMIN users.
+    - Responsible manager:
+      1) If `warehouse_id` has an active assigned `Warehouse.manager_id`, target that manager.
+      2) Otherwise, fall back to active MANAGER users with `seed_purchase.review`
+         whose `assigned_region` matches the farmer's region.
+      3) If no manager matches, escalate to Super Admins and log a warning.
+    """
+    excluded = set(exclude_user_ids or ())
+    recipients: list[uuid.UUID] = []
+    seen: set[uuid.UUID] = set()
+
+    def _add(uid: uuid.UUID) -> None:
+        if uid not in excluded and uid not in seen:
+            seen.add(uid)
+            recipients.append(uid)
+
+    admin_rows = (
+        await db.execute(
+            select(User.id).where(
+                User.role == UserRole.SUPER_ADMIN,
+                User.status == UserStatus.ACTIVE,
+            )
+        )
+    ).all()
+    for (admin_id,) in admin_rows:
+        _add(admin_id)
+
+    assigned_manager_found = False
+    if warehouse_id is not None:
+        wh_manager_id = (
+            await db.execute(
+                select(Warehouse.manager_id).where(Warehouse.id == warehouse_id)
+            )
+        ).scalar_one_or_none()
+        if wh_manager_id is not None:
+            manager_user = (
+                await db.execute(
+                    select(User).where(
+                        User.id == wh_manager_id,
+                        User.status == UserStatus.ACTIVE,
+                    )
+                )
+            ).scalar_one_or_none()
+            if manager_user is not None and role_has_permission(
+                manager_user.role, "seed_purchase.review"
+            ):
+                _add(manager_user.id)
+                assigned_manager_found = True
+
+    if not assigned_manager_found:
+        managers = (
+            await db.execute(
+                select(User)
+                .where(
+                    User.role == UserRole.MANAGER,
+                    User.status == UserStatus.ACTIVE,
+                )
+                .options(selectinload(User.staff_profile))
+            )
+        ).scalars().all()
+        for manager in managers:
+            if manager.id in excluded or not role_has_permission(
+                manager.role, "seed_purchase.review"
+            ):
+                continue
+            try:
+                await region_scope.ensure_farmer_in_actor_region(
+                    db, actor=manager, farmer_id=farmer_id
+                )
+            except ForbiddenError:
+                continue
+            _add(manager.id)
+            assigned_manager_found = True
+
+    if not assigned_manager_found:
+        logger.warning(
+            "seed_purchase_no_assigned_manager",
+            farmer_id=str(farmer_id),
+            warehouse_id=str(warehouse_id) if warehouse_id else None,
+        )
+
+    return recipients
+
+
+async def notify_seed_purchase_reviewers(
+    db: AsyncSession,
+    *,
+    farmer_id: uuid.UUID,
+    warehouse_id: uuid.UUID | None,
+    purchase_id: uuid.UUID,
+    title: str = "New stock purchase",
+    message: str = "A farmer submitted a stock purchase. Review required. Tap to view.",
+    exclude_user_ids: Iterable[uuid.UUID] | None = None,
+) -> list[Notification]:
+    user_ids = await resolve_seed_purchase_recipients(
+        db,
+        farmer_id=farmer_id,
+        warehouse_id=warehouse_id,
+        exclude_user_ids=exclude_user_ids,
+    )
+    return await _fanout_to_user_ids(
+        db,
+        user_ids=user_ids,
+        title=title,
+        message=message,
+        type_=NotificationType.INFO,
+        reference_type="seed_purchase",
+        reference_id=purchase_id,
+        staff_alert=True,
+    )
+
+
 async def resolve_eligible_users_for_permission(
     db: AsyncSession,
     *,
@@ -294,6 +426,127 @@ async def notify_permission(
         type_=type_,
         reference_type=reference_type,
         reference_id=reference_id,
+    )
+
+
+async def resolve_seed_purchase_recipients(
+    db: AsyncSession,
+    *,
+    farmer_id: uuid.UUID,
+    warehouse_id: uuid.UUID | None,
+    exclude_user_ids: Iterable[uuid.UUID] | None = None,
+) -> list[uuid.UUID]:
+    """Resolve authorized admins and the responsible manager for a seed purchase.
+
+    - Authorized admins: active SUPER_ADMIN users.
+    - Responsible manager:
+      1) If `warehouse_id` has an active assigned `Warehouse.manager_id`, target that manager.
+      2) Otherwise, fall back to active MANAGER users with `seed_purchase.review`
+         whose `assigned_region` matches the farmer's region.
+      3) If no manager matches, escalate to Super Admins and log a warning.
+    """
+    excluded = set(exclude_user_ids or ())
+    recipients: list[uuid.UUID] = []
+    seen: set[uuid.UUID] = set()
+
+    def _add(uid: uuid.UUID) -> None:
+        if uid not in excluded and uid not in seen:
+            seen.add(uid)
+            recipients.append(uid)
+
+    admin_rows = (
+        await db.execute(
+            select(User.id).where(
+                User.role == UserRole.SUPER_ADMIN,
+                User.status == UserStatus.ACTIVE,
+            )
+        )
+    ).all()
+    for (admin_id,) in admin_rows:
+        _add(admin_id)
+
+    assigned_manager_found = False
+    if warehouse_id is not None:
+        wh_manager_id = (
+            await db.execute(
+                select(Warehouse.manager_id).where(Warehouse.id == warehouse_id)
+            )
+        ).scalar_one_or_none()
+        if wh_manager_id is not None:
+            manager_user = (
+                await db.execute(
+                    select(User).where(
+                        User.id == wh_manager_id,
+                        User.status == UserStatus.ACTIVE,
+                    )
+                )
+            ).scalar_one_or_none()
+            if manager_user is not None and role_has_permission(
+                manager_user.role, "seed_purchase.review"
+            ):
+                _add(manager_user.id)
+                assigned_manager_found = True
+
+    if not assigned_manager_found:
+        managers = (
+            await db.execute(
+                select(User)
+                .where(
+                    User.role == UserRole.MANAGER,
+                    User.status == UserStatus.ACTIVE,
+                )
+                .options(selectinload(User.staff_profile))
+            )
+        ).scalars().all()
+        for manager in managers:
+            if manager.id in excluded or not role_has_permission(
+                manager.role, "seed_purchase.review"
+            ):
+                continue
+            try:
+                await region_scope.ensure_farmer_in_actor_region(
+                    db, actor=manager, farmer_id=farmer_id
+                )
+            except ForbiddenError:
+                continue
+            _add(manager.id)
+            assigned_manager_found = True
+
+    if not assigned_manager_found:
+        logger.warning(
+            "seed_purchase_no_assigned_manager",
+            farmer_id=str(farmer_id),
+            warehouse_id=str(warehouse_id) if warehouse_id else None,
+        )
+
+    return recipients
+
+
+async def notify_seed_purchase_reviewers(
+    db: AsyncSession,
+    *,
+    farmer_id: uuid.UUID,
+    warehouse_id: uuid.UUID | None,
+    purchase_id: uuid.UUID,
+    title: str = "New stock purchase",
+    message: str = "A farmer submitted a stock purchase. Review required. Tap to view.",
+    exclude_user_ids: Iterable[uuid.UUID] | None = None,
+) -> list[Notification]:
+    user_ids = await resolve_seed_purchase_recipients(
+        db,
+        farmer_id=farmer_id,
+        warehouse_id=warehouse_id,
+        exclude_user_ids=exclude_user_ids,
+    )
+    return await _fanout_to_user_ids(
+        db,
+        user_ids=user_ids,
+        title=title,
+        message=message,
+        type_=NotificationType.INFO,
+        reference_type="seed_purchase",
+        reference_id=purchase_id,
+        staff_alert=True,
     )
 
 
