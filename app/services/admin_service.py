@@ -18,7 +18,7 @@ from sqlalchemy import String, cast, func, literal_column, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.core.exceptions import ConflictError, NotFoundError
+from app.core.exceptions import ConflictError, NotFoundError, ValidationError
 from app.core.security import hash_password
 from app.models.crop import Crop, FarmVisit
 from app.models.enums import (
@@ -443,16 +443,27 @@ async def get_dashboard(db: AsyncSession) -> dict:
     }
 
 
-async def get_monthly_report(db: AsyncSession, *, month: str) -> dict:
-    """`month` in 'YYYY-MM' form. NOTE: the legacy `get_admin_dashboard` /
-    reporting RPC's exact aggregation logic was not present in the shipped
-    migrations (Master Plan §1.3) — this is a from-scratch reimplementation
-    against the reconciled schema, and should be diffed against the live
-    RPC's output during Phase 0/13 before being trusted as a drop-in
-    replacement."""
-    year, mon = (int(p) for p in month.split("-"))
-    start = date(year, mon, 1)
-    end = date(year + 1, 1, 1) if mon == 12 else date(year, mon + 1, 1)
+async def get_monthly_report(
+    db: AsyncSession,
+    *,
+    month: str | None = None,
+    start_date: date | None = None,
+    end_date: date | None = None,
+) -> dict:
+    """`month` in 'YYYY-MM' form or custom inclusive `start_date`..`end_date` range."""
+    if start_date is not None and end_date is not None:
+        if end_date < start_date:
+            raise ValidationError("end_date must be on or after start_date")
+        start = start_date
+        end = end_date + timedelta(days=1)
+        period_label = f"{start_date.isoformat()} to {end_date.isoformat()}"
+    elif month:
+        year, mon = (int(p) for p in month.split("-"))
+        start = date(year, mon, 1)
+        end = date(year + 1, 1, 1) if mon == 12 else date(year, mon + 1, 1)
+        period_label = month
+    else:
+        raise ValidationError("Provide either month or both start_date and end_date")
 
     seed_total = (
         await db.execute(
@@ -484,7 +495,7 @@ async def get_monthly_report(db: AsyncSession, *, month: str) -> dict:
     ).scalar_one()
 
     return {
-        "month": month,
+        "month": period_label,
         "total_seed_purchases_amount": Decimal(seed_total),
         "total_grain_sales_amount": Decimal(grain_total),
         "total_bookings": bookings,

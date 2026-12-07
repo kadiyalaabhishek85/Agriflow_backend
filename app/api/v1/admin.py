@@ -1,4 +1,5 @@
 import uuid
+from datetime import date
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query
@@ -112,9 +113,13 @@ async def get_dashboard(
 async def get_monthly_report(
     _: Annotated[object, Depends(require_permission("report.read"))],
     db: Annotated[AsyncSession, Depends(get_db)],
-    month: str = Query(..., pattern=r"^\d{4}-\d{2}$", description="YYYY-MM"),
+    month: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}$", description="YYYY-MM"),
+    start_date: date | None = Query(default=None, description="Optional inclusive start date (YYYY-MM-DD)"),
+    end_date: date | None = Query(default=None, description="Optional inclusive end date (YYYY-MM-DD)"),
 ):
-    data = await admin_service.get_monthly_report(db, month=month)
+    data = await admin_service.get_monthly_report(
+        db, month=month, start_date=start_date, end_date=end_date
+    )
     return SuccessResponse(data=MonthlyReportResponse(**data))
 
 
