@@ -55,14 +55,16 @@ async def update_own_profile(db: AsyncSession, *, user: User, updates: dict) -> 
             setattr(profile, field, value)
             changed[field] = str(value)
     if changed:
-        await notification_service.notify_roles(
+        await notification_service.notify_permission(
             db,
-            roles=[UserRole.MANAGER, UserRole.SUPER_ADMIN],
+            permission="farmer.read",
+            farmer_id=user.id,
             title="Farmer profile updated",
             message=f"{user.name} updated their profile details.",
             type_=NotificationType.INFO,
             reference_type="user",
             reference_id=user.id,
+            exclude_user_ids=[user.id],
         )
         await audit_service.record(
             db,

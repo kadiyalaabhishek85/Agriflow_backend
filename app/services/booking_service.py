@@ -227,13 +227,15 @@ async def create_booking(
         reference_type="booking_slot",
         reference_id=booking.id,
     )
-    await notification_service.notify_roles(
+    await notification_service.notify_permission(
         db,
-        roles=[UserRole.MANAGER, UserRole.SUPER_ADMIN],
+        permission="booking.review",
+        farmer_id=farmer.id,
         title="New warehouse booking",
         message=f"{farmer.name} booked {quantity_kg} kg at a warehouse slot.",
         reference_type="booking_slot",
         reference_id=booking.id,
+        exclude_user_ids=[farmer.id],
     )
 
     # 7. Audit.
@@ -376,14 +378,16 @@ async def update_booking_status(
         reference_id=booking.id,
     )
     if actor.role == UserRole.FARMER:
-        await notification_service.notify_roles(
+        await notification_service.notify_permission(
             db,
-            roles=[UserRole.MANAGER, UserRole.SUPER_ADMIN],
+            permission="booking.review",
+            farmer_id=booking.farmer_id,
             title="Booking cancelled by farmer",
             message=f"{actor.name} cancelled their {booking.grain_type} booking ({booking.quantity_kg} kg).",
             type_=NotificationType.WARNING,
             reference_type="booking_slot",
             reference_id=booking.id,
+            exclude_user_ids=[actor.id],
         )
     else:
         await notification_service.notify_super_admins(

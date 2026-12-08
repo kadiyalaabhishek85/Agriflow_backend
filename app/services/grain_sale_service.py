@@ -68,14 +68,16 @@ async def cancel_own_grain_sale(db: AsyncSession, *, farmer: User, sale_id: uuid
             details={"from": sale.status.value, "to": GrainSaleStatus.CANCELLED.value},
         )
     sale.status = GrainSaleStatus.CANCELLED
-    await notification_service.notify_roles(
+    await notification_service.notify_permission(
         db,
-        roles=[UserRole.SUPER_ADMIN, UserRole.MANAGER],
+        permission="grain_sale.review",
+        farmer_id=farmer.id,
         title="Grain sale offer cancelled",
         message=f"{farmer.name} cancelled their {sale.grain_type} offer ({sale.raw_material_kg} kg).",
         type_=NotificationType.WARNING,
         reference_type="grain_sale",
         reference_id=sale.id,
+        exclude_user_ids=[farmer.id],
     )
     await audit_service.record(
         db,
@@ -122,14 +124,16 @@ async def create_grain_sale(
     )
     db.add(sale)
     await db.flush()
-    await notification_service.notify_roles(
+    await notification_service.notify_permission(
         db,
-        roles=[UserRole.SUPER_ADMIN, UserRole.MANAGER],
+        permission="grain_sale.review",
+        farmer_id=farmer.id,
         title="New grain sale request",
         message=f"{farmer.name} submitted {raw_material_kg} kg of {grain_type} (Grade {grade.value}).",
         type_=NotificationType.INFO,
         reference_type="grain_sale",
         reference_id=sale.id,
+        exclude_user_ids=[farmer.id],
     )
     await audit_service.record(db, actor_id=farmer.id, action="grain_sale.create", entity_type="grain_sale", entity_id=sale.id)
     return sale
@@ -341,11 +345,11 @@ async def review_grain_sale(
         reference_type="grain_sale",
         reference_id=sale.id,
     )
-    await notification_service.notify_roles(
+    await notification_service.notify_super_admins(
         db,
-        roles=[UserRole.SUPER_ADMIN],
+        actor=manager,
         title="Grain sale reviewed",
-        message=f"Grain sale ({sale.grain_type}) was {sale.status.value}.",
+        message=f"{manager.name} marked grain sale ({sale.grain_type}) as {sale.status.value}.",
         type_=NotificationType.SUCCESS if approve else NotificationType.WARNING,
         reference_type="grain_sale",
         reference_id=sale.id,
@@ -408,11 +412,11 @@ async def pay_grain_sale(db: AsyncSession, *, manager: User, sale_id: uuid.UUID,
         reference_type="grain_sale",
         reference_id=sale.id,
     )
-    await notification_service.notify_roles(
+    await notification_service.notify_super_admins(
         db,
-        roles=[UserRole.SUPER_ADMIN],
+        actor=manager,
         title="Grain sale payment released",
-        message=f"₹{sale.total_amount} released for {sale.grain_type}.",
+        message=f"{manager.name} released ₹{sale.total_amount} for {sale.grain_type}.",
         type_=NotificationType.SUCCESS,
         reference_type="grain_sale",
         reference_id=sale.id,

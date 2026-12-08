@@ -170,3 +170,13 @@ async def list_market_rates(
 ):
     rates = await market_rate_service.list_current_rates(db)
     return SuccessResponse(data=[MarketRatePublic.model_validate(r) for r in rates])
+
+
+@market_rates_router.delete("/{crop_type}", response_model=SuccessResponse[dict])
+async def delete_crop_market_rates(
+    crop_type: str,
+    admin: Annotated[object, Depends(require_permission("market_rate.manage"))],
+    db: Annotated[AsyncSession, Depends(get_db)],
+):
+    deleted_count = await market_rate_service.delete_crop_rates(db, admin=admin, crop_type=crop_type)
+    return SuccessResponse(data={"crop_type": crop_type, "deleted_count": deleted_count})

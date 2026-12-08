@@ -1,10 +1,10 @@
 from datetime import date, timedelta
 from decimal import Decimal
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.exceptions import ConflictError, ValidationError
+from app.core.exceptions import ConflictError, NotFoundError, ValidationError
 from app.models.enums import GrainGrade
 from app.models.ledger import MarketRate
 from app.models.user import User
@@ -134,6 +134,27 @@ async def set_rates_bulk(
             )
         )
     return created
+
+
+async def delete_crop_rates(db: AsyncSession, *, admin: User, crop_type: str) -> int:
+    clean_crop = (crop_type or "").strip()
+    if not clean_crop:
+        raise ValidationError("Crop type is required")
+    result = await db.execute(
+        delete(MarketRate).where(func.lower(MarketRate.crop_type) == clean_crop.lower())
+    )
+    deleted_count = result.rowcount or 0
+    if deleted_count == 0:
+        raise NotFoundError(f"No market rates found for {clean_crop}")
+    await audit_service.record(
+        db,
+        actor_id=admin.id,
+        action="market_rate.delete_crop",
+        entity_type="market_rate",
+        new_value={"crop_type": clean_crop, "deleted_count": deleted_count},
+    )
+    await db.flush()
+    return deleted_count
 
 
 async def resolve_price_per_kg(db: AsyncSession, *, crop_type: str, grade) -> Decimal:

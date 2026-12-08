@@ -80,14 +80,16 @@ async def register_crop(
                 scheduled_date=sowing_date + timedelta(days=30 * month),
             )
         )
-    await notification_service.notify_roles(
+    await notification_service.notify_permission(
         db,
-        roles=[UserRole.MANAGER, UserRole.SUPER_ADMIN],
+        permission="visit.read",
+        farmer_id=farmer.id,
         title="New crop registered",
         message=f"{farmer.name} registered {acres} acres of {crop_name or crop_type}.",
         type_=NotificationType.INFO,
         reference_type="crop",
         reference_id=crop.id,
+        exclude_user_ids=[farmer.id],
     )
     await audit_service.record(db, actor_id=farmer.id, action="crop.register", entity_type="crop", entity_id=crop.id)
     await db.flush()
