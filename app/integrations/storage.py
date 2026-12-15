@@ -69,7 +69,17 @@ def _is_private_key(key: str) -> bool:
 
 def _s3_read_url(key: str) -> str:
     if settings.S3_PUBLIC_BASE_URL and not _is_private_key(key):
-        return f"{settings.S3_PUBLIC_BASE_URL.rstrip('/')}/{key}"
+        base = settings.S3_PUBLIC_BASE_URL.rstrip("/")
+        # Supabase public object URLs require `/<bucket>/<object_key>`.
+        # When S3_PUBLIC_BASE_URL points at `.../storage/v1/object/public`
+        # without the bucket suffix, include settings.S3_BUCKET.
+        if (
+            base.endswith("/storage/v1/object/public")
+            and settings.S3_BUCKET
+            and not key.startswith(f"{settings.S3_BUCKET}/")
+        ):
+            return f"{base}/{settings.S3_BUCKET}/{key}"
+        return f"{base}/{key}"
     if not _require_s3():
         if not settings.SUPABASE_URL:
             raise ValidationError("Storage provider is not configured for reading files")
@@ -79,6 +89,57 @@ def _s3_read_url(key: str) -> str:
         Params={"Bucket": settings.S3_BUCKET, "Key": key},
         ExpiresIn=settings.S3_PRESIGN_EXPIRES_SECONDS,
     )
+
+
+def is_local_device_path(value: str | None) -> bool:
+    """Returns True if *value* looks like a local mobile/desktop filesystem path."""
+    if not value:
+        return False
+    v = value.strip()
+    if not v:
+        return False
+    lower = v.lower()
+    if lower.startswith(("file://", "content://", "/data/", "/storage/emulated/", "/var/mobile/")):
+        return True
+    if len(v) >= 3 and v[1:3] in (":\\", ":/"):
+        return True
+    return False
+
+
+def resolve_media_url(raw_url: str | None) -> str | None:
+    """Normalizes stored image/document references into a valid, non-expired URL."""
+    if not raw_url:
+        return None
+    trimmed = raw_url.strip()
+    if not trimmed or is_local_device_path(trimmed):
+        return None
+
+    # Repair legacy Supabase public URLs that omitted S3_BUCKET (`.../public/uploads/...`)
+    marker = "/storage/v1/object/public/"
+    if marker in trimmed and settings.STORAGE_PROVIDER == "s3" and settings.S3_BUCKET:
+        tail = trimmed.split(marker, 1)[1].split("?", 1)[0].lstrip("/")
+        if tail and not tail.startswith(f"{settings.S3_BUCKET}/"):
+            return read_url(tail)
+
+    # Refresh S3 presigned URLs (e.g. farm-visits / farmer-documents / crop-scans)
+    if "X-Amz-Date=" in trimmed and "X-Amz-Expires=" in trimmed:
+        path_part = trimmed.split("?", 1)[0]
+        if settings.S3_BUCKET and f"/{settings.S3_BUCKET}/" in path_part:
+            key = path_part.split(f"/{settings.S3_BUCKET}/", 1)[1].lstrip("/")
+            if key:
+                return read_url(key)
+        for prefix in ("uploads/", "farm-visits/", "farmer-documents/", "crop-scans/", "avatars/"):
+            if f"/{prefix}" in path_part:
+                key = prefix + path_part.split(f"/{prefix}", 1)[1].lstrip("/")
+                return read_url(key)
+
+    if trimmed.startswith(("http://", "https://", "data:")):
+        return trimmed
+    return read_url(trimmed)
+
+
+def resolve_seed_image_url(raw_url: str | None) -> str | None:
+    return resolve_media_url(raw_url)
 
 
 def read_url(object_path: str | None) -> str | None:

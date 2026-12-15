@@ -163,6 +163,15 @@ async def set_market_rates_bulk(
     return SuccessResponse(data=[MarketRatePublic.model_validate(r) for r in rates])
 
 
+@market_rates_router.get("/crop-types", response_model=SuccessResponse[list[str]])
+async def list_market_crop_types(
+    _: Annotated[object, Depends(require_permission("market_rate.read"))],
+    db: Annotated[AsyncSession, Depends(get_db)],
+):
+    crop_types = await market_rate_service.list_available_crop_types(db)
+    return SuccessResponse(data=crop_types)
+
+
 @market_rates_router.get("", response_model=SuccessResponse[list[MarketRatePublic]])
 async def list_market_rates(
     _: Annotated[object, Depends(require_permission("market_rate.read"))],

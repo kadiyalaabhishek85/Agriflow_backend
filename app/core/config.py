@@ -76,7 +76,7 @@ class Settings(BaseSettings):
     S3_ACCESS_KEY_ID: str = ""
     S3_SECRET_ACCESS_KEY: str = ""
     S3_PUBLIC_BASE_URL: str = ""
-    S3_PRESIGN_EXPIRES_SECONDS: int = 900
+    S3_PRESIGN_EXPIRES_SECONDS: int = 604800
 
     @field_validator(
         "STORAGE_PROVIDER", "SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY",

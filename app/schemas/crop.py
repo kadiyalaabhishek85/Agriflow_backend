@@ -4,6 +4,8 @@ from decimal import Decimal
 
 from pydantic import BaseModel, Field, field_validator
 
+from app.integrations.storage import is_local_device_path
+
 from app.models.enums import CropStatus, VisitStatus
 from app.schemas.common import ORMBase
 
@@ -64,6 +66,13 @@ class VisitCompleteRequest(BaseModel):
     recommendation: str | None = None
     image_path: str | None = None
     actual_date: date | None = None
+
+    @field_validator("image_path")
+    @classmethod
+    def _reject_local_device_path(cls, value: str | None) -> str | None:
+        if is_local_device_path(value):
+            raise ValueError("Local device file paths cannot be saved as visit photo paths")
+        return value
 
 
 class FarmVisitCreate(BaseModel):

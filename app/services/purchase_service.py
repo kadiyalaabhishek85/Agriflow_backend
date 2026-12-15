@@ -154,6 +154,9 @@ async def create_seed(db: AsyncSession, *, admin: User, **fields) -> Seed:
     else:
         warehouse_ids = []
 
+    if "image_url" in fields and fields["image_url"] is not None:
+        raw_img = str(fields["image_url"]).strip()
+        fields["image_url"] = raw_img or None
     seed = Seed(**fields)
     db.add(seed)
     await db.flush()
@@ -193,7 +196,10 @@ async def update_seed(db: AsyncSession, *, admin: User, seed_id: uuid.UUID, **fi
     warehouse_ids = fields.pop("warehouse_ids", None)
 
     for k, v in fields.items():
-        if v is not None:
+        if k == "image_url" and v is not None:
+            cleaned = str(v).strip()
+            seed.image_url = cleaned or None
+        elif v is not None:
             setattr(seed, k, v)
 
     if warehouse_ids_provided and warehouse_ids is not None:

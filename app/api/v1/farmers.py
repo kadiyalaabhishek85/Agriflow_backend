@@ -21,6 +21,8 @@ from app.schemas.farmer import (
     FarmerDashboardResponse,
     FarmerDocumentView,
     FarmerProfilePublic,
+    ProfileChangeRequestPublic,
+    ProfileChangeReviewRequest,
     UpdateFarmerProfileRequest,
 )
 from app.services import document_service, farmer_service
@@ -43,8 +45,15 @@ async def update_my_profile(
     user: Annotated[object, Depends(require_permission("profile.update.own"))],
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
-    profile = await farmer_service.update_own_profile(db, user=user, updates=body.model_dump(exclude_unset=True))
-    return SuccessResponse(data=FarmerProfilePublic.model_validate(profile))
+    req, profile = await farmer_service.submit_profile_change_request(
+        db, farmer=user, updates=body.model_dump(exclude_unset=True)
+    )
+    msg = (
+        "Your changes were submitted for approval."
+        if req is not None
+        else "No changes detected."
+    )
+    return SuccessResponse(data=FarmerProfilePublic.model_validate(profile), message=msg)
 
 
 @router.get("/me/dashboard", response_model=SuccessResponse[FarmerDashboardResponse])
@@ -106,6 +115,35 @@ async def review_bank_change(
     return SuccessResponse(data=BankChangeRequestPublic.model_validate(req))
 
 
+@router.get("/profile-change-requests", response_model=PaginatedResponse[ProfileChangeRequestPublic])
+async def list_profile_change_requests(
+    params: Pagination,
+    _: Annotated[object, Depends(require_permission("farmer.approve"))],
+    db: Annotated[AsyncSession, Depends(get_db)],
+):
+    rows, total = await farmer_service.list_profile_change_requests(
+        db, params=params, status_filter=params.status
+    )
+    total_pages = (total + params.page_size - 1) // params.page_size if total else 0
+    return PaginatedResponse(
+        data=[farmer_service.build_profile_change_public(req, farmer=farmer) for req, farmer in rows],
+        pagination=PaginationSchema(page=params.page, page_size=params.page_size, total=total, total_pages=total_pages),
+    )
+
+
+@router.patch("/profile-change-requests/{request_id}", response_model=SuccessResponse[ProfileChangeRequestPublic])
+async def review_profile_change_request(
+    request_id: uuid.UUID,
+    body: ProfileChangeReviewRequest,
+    reviewer: Annotated[object, Depends(require_permission("farmer.approve"))],
+    db: Annotated[AsyncSession, Depends(get_db)],
+):
+    req, farmer = await farmer_service.review_profile_change(
+        db, reviewer=reviewer, request_id=request_id, approve=body.approve, admin_notes=body.admin_notes
+    )
+    return SuccessResponse(data=farmer_service.build_profile_change_public(req, farmer=farmer))
+
+
 @router.get("", response_model=PaginatedResponse[FarmerAdminView])
 async def list_farmers(
     params: Pagination,
@@ -113,9 +151,20 @@ async def list_farmers(
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     farmers, total = await farmer_service.list_farmers(db, params=params, actor=actor)
+    pending_map = await farmer_service.get_pending_profile_requests_map(
+        db, farmer_ids=[f.id for f in farmers]
+    )
     total_pages = (total + params.page_size - 1) // params.page_size if total else 0
+    items = []
+    for f in farmers:
+        view = FarmerAdminView.model_validate(f)
+        if f.id in pending_map:
+            view.pending_profile_request = farmer_service.build_profile_change_public(
+                pending_map[f.id], farmer=f
+            )
+        items.append(view)
     return PaginatedResponse(
-        data=[FarmerAdminView.model_validate(f) for f in farmers],
+        data=items,
         pagination=PaginationSchema(page=params.page, page_size=params.page_size, total=total, total_pages=total_pages),
     )
 
@@ -152,7 +201,13 @@ async def get_farmer(
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     farmer, _profile = await farmer_service.get_farmer_detail(db, farmer_id=farmer_id, actor=actor)
-    return SuccessResponse(data=FarmerAdminView.model_validate(farmer))
+    pending_map = await farmer_service.get_pending_profile_requests_map(db, farmer_ids=[farmer.id])
+    view = FarmerAdminView.model_validate(farmer)
+    if farmer.id in pending_map:
+        view.pending_profile_request = farmer_service.build_profile_change_public(
+            pending_map[farmer.id], farmer=farmer
+        )
+    return SuccessResponse(data=view)
 
 
 @router.get("/{farmer_id}/documents", response_model=SuccessResponse[list[FarmerDocumentView]])

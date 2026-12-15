@@ -20,10 +20,23 @@ from app.services import crop_service
 router = APIRouter(prefix="/farm-visits", tags=["farm-visits"])
 
 
+def _extract_report_photo_ref(report: str | None) -> str | None:
+    if not report:
+        return None
+    for line in report.splitlines():
+        trimmed = line.strip()
+        if trimmed.lower().startswith("[field photo]:"):
+            val = trimmed[len("[field photo]:"):].strip()
+            if val:
+                return val
+    return None
+
+
 def _visit_public(visit) -> FarmVisitPublic:
     out = FarmVisitPublic.model_validate(visit)
-    if visit.image_path:
-        out.image_url = storage.read_url(visit.image_path)
+    ref = visit.image_path or _extract_report_photo_ref(getattr(visit, "report", None))
+    if ref:
+        out.image_url = storage.resolve_media_url(ref)
     return out
 
 

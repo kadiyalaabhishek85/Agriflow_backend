@@ -18,6 +18,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    JSON,
     Numeric,
     String,
     Text,
@@ -104,6 +105,33 @@ class BankChangeRequest(Base, UUIDPKMixin):
     status: Mapped[BankRequestStatus] = mapped_column(
         SAEnum(
             BankRequestStatus, name="bank_request_status", native_enum=False,
+            values_callable=lambda e: [i.value for i in e],
+        ),
+        default=BankRequestStatus.PENDING,
+        nullable=False,
+    )
+    admin_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    requested_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    reviewed_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+
+
+class ProfileChangeRequest(Base, UUIDPKMixin):
+    __tablename__ = "profile_change_requests"
+    __table_args__ = (
+        Index("ix_profile_change_requests_status_requested", "status", "requested_at"),
+        Index("ix_profile_change_requests_farmer_status", "farmer_id", "status"),
+    )
+
+    farmer_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id"), nullable=False, index=True
+    )
+    changes: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    status: Mapped[BankRequestStatus] = mapped_column(
+        SAEnum(
+            BankRequestStatus,
+            name="profile_change_status",
+            native_enum=False,
             values_callable=lambda e: [i.value for i in e],
         ),
         default=BankRequestStatus.PENDING,

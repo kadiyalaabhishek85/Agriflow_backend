@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import get_db
 from app.core.dependencies import require_permission
 from app.core.exceptions import NotFoundError
+from app.integrations import storage
 from app.models.enums import UserRole
 from app.models.seed import Seed
 from app.models.warehouse import Warehouse
@@ -51,7 +52,7 @@ def _to_seed_public(seed: Seed, warehouses: list[Warehouse] | None = None) -> Se
         warehouse_ids=[w.id for w in wh_list],
         warehouses=briefs,
         description=seed.description,
-        image_url=seed.image_url,
+        image_url=storage.resolve_seed_image_url(seed.image_url),
         is_active=seed.is_active,
     )
 

@@ -24,7 +24,7 @@ router = APIRouter(prefix="/transactions", tags=["transactions"])
 def _transaction_public(txn) -> TransactionPublic:
     response = TransactionPublic.model_validate(txn)
     if txn.payment_proof_path:
-        response.payment_proof_url = storage.read_url(txn.payment_proof_path)
+        response.payment_proof_url = storage.resolve_media_url(txn.payment_proof_path)
     return response
 
 

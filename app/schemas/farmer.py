@@ -1,6 +1,7 @@
 import uuid
 from datetime import datetime
 from decimal import Decimal
+from typing import Any
 
 from pydantic import BaseModel, EmailStr, Field, field_validator
 
@@ -90,6 +91,33 @@ class FarmerApprovalRequest(BaseModel):
             raise ValueError("Farmer approval can only set active / rejected / suspended")
 
 
+class ProfileChangeFieldDiff(BaseModel):
+    field: str
+    label: str
+    current_value: str | None = None
+    requested_value: str | None = None
+    sensitive: bool = False
+
+
+class ProfileChangeRequestPublic(ORMBase):
+    id: uuid.UUID
+    farmer_id: uuid.UUID
+    farmer_name: str | None = None
+    farmer_phone: str | None = None
+    changes: dict[str, Any] = Field(default_factory=dict)
+    diffs: list[ProfileChangeFieldDiff] = Field(default_factory=list)
+    status: BankRequestStatus
+    admin_notes: str | None = None
+    requested_at: datetime
+    reviewed_at: datetime | None = None
+    reviewed_by: uuid.UUID | None = None
+
+
+class ProfileChangeReviewRequest(BaseModel):
+    approve: bool
+    admin_notes: str | None = Field(default=None, max_length=1000)
+
+
 class FarmerAdminView(ORMBase):
     id: uuid.UUID
     name: str
@@ -98,6 +126,7 @@ class FarmerAdminView(ORMBase):
     status: UserStatus
     created_at: datetime
     farmer_profile: FarmerProfilePublic | None
+    pending_profile_request: ProfileChangeRequestPublic | None = None
 
 
 class FarmerDocumentView(BaseModel):

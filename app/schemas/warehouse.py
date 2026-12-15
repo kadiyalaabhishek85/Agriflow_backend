@@ -3,7 +3,7 @@ from datetime import date, time
 from decimal import Decimal
 from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
 from app.models.enums import BookingStatus
 from app.schemas.common import ORMBase
@@ -32,6 +32,18 @@ class WarehousePublic(ORMBase):
     current_load_kg: Decimal
     manager_id: uuid.UUID | None = None
     is_active: bool
+
+
+class WarehouseDeleteRequest(BaseModel):
+    reason: str = Field(min_length=1, max_length=500)
+
+    @field_validator("reason")
+    @classmethod
+    def _reason_must_not_be_blank(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("A deletion reason is required")
+        return value
 
 
 class WarehouseBrief(ORMBase):

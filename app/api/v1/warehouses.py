@@ -12,6 +12,7 @@ from app.models.user import User
 from app.schemas.common import SuccessResponse
 from app.schemas.warehouse import (
     WarehouseCreate,
+    WarehouseDeleteRequest,
     WarehouseInventoryAdd,
     WarehouseInventoryPublic,
     WarehousePublic,
@@ -79,10 +80,13 @@ async def update_warehouse(
 @router.delete("/{warehouse_id}", status_code=204)
 async def delete_warehouse(
     warehouse_id: uuid.UUID,
+    body: WarehouseDeleteRequest,
     actor: Annotated[object, Depends(require_permission("warehouse.create"))],
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
-    await booking_service.delete_warehouse(db, actor=actor, warehouse_id=warehouse_id)
+    await booking_service.delete_warehouse(
+        db, actor=actor, warehouse_id=warehouse_id, reason=body.reason
+    )
 
 
 @router.get(

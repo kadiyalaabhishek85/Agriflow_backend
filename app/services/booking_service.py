@@ -517,7 +517,9 @@ async def update_warehouse(
     return warehouse
 
 
-async def delete_warehouse(db: AsyncSession, *, actor: User, warehouse_id: uuid.UUID) -> None:
+async def delete_warehouse(
+    db: AsyncSession, *, actor: User, warehouse_id: uuid.UUID, reason: str | None = None
+) -> None:
     from app.models.seed import Seed, SeedPurchase, SeedWarehouse
 
     result = await db.execute(
@@ -581,7 +583,12 @@ async def delete_warehouse(db: AsyncSession, *, actor: User, warehouse_id: uuid.
         reference_id=warehouse.id,
     )
     await audit_service.record(
-        db, actor_id=actor.id, action="warehouse.delete", entity_type="warehouse", entity_id=warehouse.id
+        db,
+        actor_id=actor.id,
+        action="warehouse.delete",
+        entity_type="warehouse",
+        entity_id=warehouse.id,
+        new_value={"reason": reason} if reason else None,
     )
 
     if historical_bookings_count > 0:

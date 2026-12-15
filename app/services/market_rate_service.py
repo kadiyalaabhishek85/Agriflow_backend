@@ -5,9 +5,10 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import ConflictError, ValidationError
+from app.models.crop import Crop
 from app.models.enums import GrainGrade
 from app.models.ledger import MarketRate
-from app.models.user import User
+from app.models.user import FarmerProfile, User
 from app.services import audit_service
 
 DEFAULT_YIELD_KG_PER_ACRE: dict[str, Decimal] = {
@@ -25,6 +26,61 @@ DEFAULT_YIELD_KG_PER_ACRE: dict[str, Decimal] = {
     "chili": Decimal("1400"),
 }
 FALLBACK_YIELD_KG_PER_ACRE = Decimal("1000")
+
+
+DEFAULT_CROP_TYPES: tuple[str, ...] = (
+    "Rice",
+    "Wheat",
+    "Maize",
+    "Cotton",
+    "Groundnut",
+    "Sugarcane",
+    "Turmeric",
+    "Chili",
+)
+
+
+async def list_available_crop_types(db: AsyncSession) -> list[str]:
+    """Return deduplicated crop types from farmers' crops, profiles, rates, and defaults."""
+    seen: dict[str, str] = {}
+
+    def _add(raw: str | None) -> None:
+        if not raw:
+            return
+        cleaned = raw.strip()
+        if not cleaned:
+            return
+        key = cleaned.lower()
+        if key not in seen:
+            seen[key] = cleaned
+
+    for default_crop in DEFAULT_CROP_TYPES:
+        _add(default_crop)
+
+    crop_rows = (
+        await db.execute(select(Crop.crop_type).where(Crop.crop_type.is_not(None)).distinct())
+    ).scalars().all()
+    for c in crop_rows:
+        _add(c)
+
+    prof_rows = (
+        await db.execute(
+            select(FarmerProfile.primary_crop, FarmerProfile.secondary_crop)
+        )
+    ).all()
+    for primary, secondary in prof_rows:
+        _add(primary)
+        _add(secondary)
+
+    rate_rows = (
+        await db.execute(
+            select(MarketRate.crop_type).where(MarketRate.crop_type.is_not(None)).distinct()
+        )
+    ).scalars().all()
+    for r in rate_rows:
+        _add(r)
+
+    return sorted(seen.values(), key=lambda s: s.lower())
 
 
 async def list_current_rates(db: AsyncSession) -> list[MarketRate]:

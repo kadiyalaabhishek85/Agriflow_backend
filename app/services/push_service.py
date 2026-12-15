@@ -50,7 +50,7 @@ class Push:
     body: str
     data: dict[str, str]
     event_key: str | None = None
-    channel_id: str = "high_importance_channel"
+    channel_id: str = "agriflow_alerts"
     data_only: bool = False
 
 
@@ -146,7 +146,7 @@ def _multicast(messaging, tokens: list[str], push: Push):
         android=messaging.AndroidConfig(
             priority="high",
             notification=messaging.AndroidNotification(
-                channel_id=push.channel_id or "high_importance_channel",
+                channel_id=push.channel_id or "agriflow_alerts",
                 priority="high",
                 default_sound=True,
                 default_vibrate_timings=True,
@@ -444,7 +444,7 @@ async def send_test_push(
     db: AsyncSession,
     *,
     user_id: uuid.UUID,
-    channel_id: str = "high_importance_channel",
+    channel_id: str = "agriflow_alerts",
 ) -> dict:
     """Diagnostic tool: sends an immediate FCM test push to the user's active device tokens."""
     from app.models.user import FcmDeviceToken

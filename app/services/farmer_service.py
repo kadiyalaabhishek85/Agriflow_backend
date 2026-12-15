@@ -1,16 +1,97 @@
 import uuid
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 
 from sqlalchemy import String, cast, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.exceptions import ConflictError, NotFoundError, ValidationError
+from app.core.security import encrypt_aadhaar
 from app.models.enums import BankRequestStatus, NotificationType, UserRole, UserStatus
-from app.models.ledger import BankChangeRequest
+from app.models.ledger import BankChangeRequest, ProfileChangeRequest
 from app.models.user import FarmerProfile, User
 from app.schemas.common import PageParams
+from app.schemas.farmer import ProfileChangeFieldDiff, ProfileChangeRequestPublic
 from app.services import audit_service, notification_service, region_scope
+
+
+_PROFILE_USER_FIELDS = {"name", "email"}
+_PROFILE_FIELD_LABELS = {
+    "name": "Full Name",
+    "email": "Email",
+    "address": "Address",
+    "village": "Village",
+    "district": "District",
+    "state": "State",
+    "pincode": "Pincode",
+    "acres_of_land": "Land Size",
+    "primary_crop": "Primary Crop",
+    "secondary_crop": "Secondary Crop",
+    "soil_type": "Soil Type",
+    "irrigation_type": "Irrigation Type",
+    "aadhaar_number": "Aadhaar Number",
+    "preferred_language": "Preferred Language",
+}
+_SENSITIVE_PROFILE_FIELDS = {"aadhaar_number"}
+
+
+def _normalize_profile_value(field: str, value):
+    if value is None:
+        return None
+    if field == "acres_of_land":
+        try:
+            d = Decimal(str(value).strip())
+            return str(d.quantize(Decimal("0.01")))
+        except (InvalidOperation, ValueError):
+            return str(value).strip()
+    s = str(value).strip()
+    return s if s else None
+
+
+def _mask_sensitive_value(field: str, value: str | None) -> str | None:
+    if value is None:
+        return None
+    if field in _SENSITIVE_PROFILE_FIELDS:
+        digits = "".join(ch for ch in str(value) if ch.isdigit())
+        if len(digits) >= 4:
+            return f"****{digits[-4:]}"
+        return "****"
+    return str(value)
+
+
+def build_profile_change_public(
+    req: ProfileChangeRequest, *, farmer: User | None = None
+) -> ProfileChangeRequestPublic:
+    diffs: list[ProfileChangeFieldDiff] = []
+    for field, pair in (req.changes or {}).items():
+        if not isinstance(pair, dict):
+            continue
+        sensitive = field in _SENSITIVE_PROFILE_FIELDS
+        cur = pair.get("current_display") if sensitive else pair.get("current")
+        req_val = pair.get("requested_display") if sensitive else pair.get("requested")
+        diffs.append(
+            ProfileChangeFieldDiff(
+                field=field,
+                label=_PROFILE_FIELD_LABELS.get(field, field.replace("_", " ").title()),
+                current_value=str(cur) if cur is not None else None,
+                requested_value=str(req_val) if req_val is not None else None,
+                sensitive=sensitive,
+            )
+        )
+    return ProfileChangeRequestPublic(
+        id=req.id,
+        farmer_id=req.farmer_id,
+        farmer_name=farmer.name if farmer else None,
+        farmer_phone=farmer.phone if farmer else None,
+        changes=req.changes or {},
+        diffs=diffs,
+        status=req.status,
+        admin_notes=req.admin_notes,
+        requested_at=req.requested_at,
+        reviewed_at=req.reviewed_at,
+        reviewed_by=req.reviewed_by,
+    )
 
 
 async def generate_farmer_code(db: AsyncSession, *, year: int | None = None) -> str:
@@ -42,6 +123,237 @@ async def get_own_profile(db: AsyncSession, *, user: User) -> tuple[User, Farmer
     if profile is None:
         raise NotFoundError("Farmer profile not found")
     return user, profile
+
+
+async def submit_profile_change_request(
+    db: AsyncSession, *, farmer: User, updates: dict
+) -> tuple[ProfileChangeRequest | None, FarmerProfile]:
+    result = await db.execute(select(FarmerProfile).where(FarmerProfile.user_id == farmer.id))
+    profile = result.scalar_one_or_none()
+    if profile is None:
+        raise NotFoundError("Farmer profile not found")
+
+    if updates.get("email") and updates["email"] != farmer.email:
+        taken = await db.execute(select(User.id).where(User.email == updates["email"], User.id != farmer.id))
+        if taken.scalar_one_or_none() is not None:
+            raise ConflictError("That email address is already used by another account")
+
+    changes: dict[str, dict] = {}
+    for field, raw_val in updates.items():
+        if field not in _PROFILE_FIELD_LABELS:
+            continue
+        target_obj = farmer if field in _PROFILE_USER_FIELDS else profile
+        if not hasattr(target_obj, field):
+            continue
+        current_raw = getattr(target_obj, field)
+        norm_current = _normalize_profile_value(field, current_raw)
+        if field == "aadhaar_number" and raw_val is not None:
+            norm_requested = _normalize_profile_value(field, raw_val)
+            if norm_requested is None:
+                continue
+            changes[field] = {
+                "current": norm_current,
+                "requested": encrypt_aadhaar(norm_requested),
+                "current_display": _mask_sensitive_value(field, norm_current),
+                "requested_display": _mask_sensitive_value(field, norm_requested),
+            }
+            continue
+        norm_requested = _normalize_profile_value(field, raw_val)
+        if norm_current != norm_requested:
+            changes[field] = {
+                "current": norm_current,
+                "requested": norm_requested,
+            }
+
+    if not changes:
+        return None, profile
+
+    existing_pending = (
+        await db.execute(
+            select(ProfileChangeRequest)
+            .where(
+                ProfileChangeRequest.farmer_id == farmer.id,
+                ProfileChangeRequest.status == BankRequestStatus.PENDING,
+            )
+            .order_by(ProfileChangeRequest.requested_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+
+    if existing_pending is not None:
+        if existing_pending.changes == changes:
+            return existing_pending, profile
+        raise ConflictError("You already have a pending profile change request awaiting admin approval.")
+
+    req = ProfileChangeRequest(
+        farmer_id=farmer.id,
+        changes=changes,
+        status=BankRequestStatus.PENDING,
+    )
+    db.add(req)
+    await db.flush()
+
+    try:
+        await notification_service.notify_roles(
+            db,
+            roles=[UserRole.SUPER_ADMIN],
+            title="Farmer profile change request",
+            message=f"{farmer.name} submitted profile changes for approval.",
+            type_=NotificationType.INFO,
+            reference_type="farmer",
+            reference_id=farmer.id,
+        )
+    except Exception:
+        pass
+
+    await audit_service.record(
+        db,
+        actor_id=farmer.id,
+        action="profile_change.request",
+        entity_type="profile_change_request",
+        entity_id=req.id,
+        new_value={k: ("[REDACTED]" if k in _SENSITIVE_PROFILE_FIELDS else v) for k, v in changes.items()},
+    )
+    return req, profile
+
+
+async def get_pending_profile_requests_map(
+    db: AsyncSession, *, farmer_ids: list[uuid.UUID]
+) -> dict[uuid.UUID, ProfileChangeRequest]:
+    if not farmer_ids:
+        return {}
+    rows = (
+        await db.execute(
+            select(ProfileChangeRequest)
+            .where(
+                ProfileChangeRequest.farmer_id.in_(farmer_ids),
+                ProfileChangeRequest.status == BankRequestStatus.PENDING,
+            )
+            .order_by(ProfileChangeRequest.requested_at.desc())
+        )
+    ).scalars().all()
+    out: dict[uuid.UUID, ProfileChangeRequest] = {}
+    for row in rows:
+        out.setdefault(row.farmer_id, row)
+    return out
+
+
+async def list_profile_change_requests(
+    db: AsyncSession, *, params: PageParams, status_filter: str | None = None
+) -> tuple[list[tuple[ProfileChangeRequest, User]], int]:
+    query = select(ProfileChangeRequest, User).join(User, User.id == ProfileChangeRequest.farmer_id)
+    count_query = select(func.count()).select_from(ProfileChangeRequest)
+    if status_filter and status_filter.strip():
+        norm = status_filter.strip().lower()
+        query = query.where(func.lower(cast(ProfileChangeRequest.status, String)) == norm)
+        count_query = count_query.where(func.lower(cast(ProfileChangeRequest.status, String)) == norm)
+    total = (await db.execute(count_query)).scalar_one()
+    query = (
+        query.order_by(ProfileChangeRequest.requested_at.desc())
+        .offset((params.page - 1) * params.page_size)
+        .limit(params.page_size)
+    )
+    rows = list((await db.execute(query)).all())
+    return rows, total
+
+
+async def review_profile_change(
+    db: AsyncSession,
+    *,
+    reviewer: User,
+    request_id: uuid.UUID,
+    approve: bool,
+    admin_notes: str | None = None,
+) -> tuple[ProfileChangeRequest, User]:
+    stmt = select(ProfileChangeRequest).where(ProfileChangeRequest.id == request_id)
+    try:
+        stmt = stmt.with_for_update()
+    except Exception:
+        pass
+    req = (await db.execute(stmt)).scalar_one_or_none()
+    if req is None:
+        raise NotFoundError("Profile change request not found")
+    if req.status != BankRequestStatus.PENDING:
+        raise ConflictError("This profile change request has already been reviewed")
+
+    farmer = await load_farmer_with_profile(db, farmer_id=req.farmer_id)
+    if farmer is None or farmer.farmer_profile is None:
+        raise NotFoundError("Farmer profile not found")
+    profile = farmer.farmer_profile
+
+    if approve:
+        # Conflict guard: verify no requested field changed on the live profile since submission
+        for field, pair in (req.changes or {}).items():
+            if not isinstance(pair, dict) or field not in _PROFILE_FIELD_LABELS:
+                continue
+            target_obj = farmer if field in _PROFILE_USER_FIELDS else profile
+            live_norm = _normalize_profile_value(field, getattr(target_obj, field, None))
+            submitted_current = pair.get("current")
+            if live_norm != submitted_current:
+                raise ConflictError(
+                    "Farmer profile was modified after this request was submitted. Please refresh and review again."
+                )
+
+        # Check email uniqueness before applying
+        email_pair = (req.changes or {}).get("email")
+        if isinstance(email_pair, dict) and email_pair.get("requested"):
+            taken = await db.execute(
+                select(User.id).where(User.email == email_pair["requested"], User.id != farmer.id)
+            )
+            if taken.scalar_one_or_none() is not None:
+                raise ConflictError("That email address is already used by another account")
+
+        for field, pair in (req.changes or {}).items():
+            if not isinstance(pair, dict) or field not in _PROFILE_FIELD_LABELS:
+                continue
+            target_obj = farmer if field in _PROFILE_USER_FIELDS else profile
+            new_val = pair.get("requested")
+            if field == "acres_of_land" and new_val is not None:
+                new_val = Decimal(str(new_val))
+            setattr(target_obj, field, new_val)
+
+    req.status = BankRequestStatus.APPROVED if approve else BankRequestStatus.REJECTED
+    req.admin_notes = (admin_notes or "").strip() or None
+    req.reviewed_at = datetime.now(timezone.utc)
+    req.reviewed_by = reviewer.id
+    await db.flush()
+
+    await audit_service.record(
+        db,
+        actor_id=reviewer.id,
+        action="profile_change.approve" if approve else "profile_change.reject",
+        entity_type="profile_change_request",
+        entity_id=req.id,
+        new_value={"farmer_id": str(farmer.id), "status": req.status.value, "notes": req.admin_notes},
+    )
+
+    try:
+        if approve:
+            await notification_service.notify_user(
+                db,
+                user_id=farmer.id,
+                title="Profile update approved",
+                message="Your profile details have been approved and updated.",
+                type_=NotificationType.SUCCESS,
+                reference_type="farmer",
+                reference_id=farmer.id,
+            )
+        else:
+            reason = req.admin_notes or "Please review your details and resubmit."
+            await notification_service.notify_user(
+                db,
+                user_id=farmer.id,
+                title="Profile update rejected",
+                message=f"Your profile change request was rejected: {reason}",
+                type_=NotificationType.WARNING,
+                reference_type="farmer",
+                reference_id=farmer.id,
+            )
+    except Exception:
+        # Keep the saved review decision even if notification delivery fails
+        pass
+
+    return req, farmer
 
 
 async def update_own_profile(db: AsyncSession, *, user: User, updates: dict) -> FarmerProfile:
@@ -202,8 +514,19 @@ async def list_farmers(
 
     if params.status and params.status.strip():
         normalized_status = params.status.strip().lower()
-        query = query.where(func.lower(cast(User.status, String)) == normalized_status)
-        count_query = count_query.where(func.lower(cast(User.status, String)) == normalized_status)
+        if normalized_status == "pending":
+            pending_req_farmer_ids = select(ProfileChangeRequest.farmer_id).where(
+                ProfileChangeRequest.status == BankRequestStatus.PENDING
+            )
+            cond = or_(
+                func.lower(cast(User.status, String)) == "pending",
+                User.id.in_(pending_req_farmer_ids),
+            )
+            query = query.where(cond)
+            count_query = count_query.where(cond)
+        else:
+            query = query.where(func.lower(cast(User.status, String)) == normalized_status)
+            count_query = count_query.where(func.lower(cast(User.status, String)) == normalized_status)
     if params.search:
         pattern = f"%{params.search}%"
         query = query.where(User.name.ilike(pattern) | User.phone.ilike(pattern))

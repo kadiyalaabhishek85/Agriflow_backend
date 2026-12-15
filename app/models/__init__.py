@@ -11,6 +11,7 @@ from app.models.ledger import (  # noqa: F401
     IdempotencyRecord,
     MarketRate,
     Notification,
+    ProfileChangeRequest,
     Transaction,
 )
 from app.models.seed import Seed, SeedPurchase, SeedWarehouse  # noqa: F401

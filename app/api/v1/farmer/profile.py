@@ -62,39 +62,21 @@ async def update_profile(
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     updates = body.model_dump(exclude_unset=True)
-    profile = await _load(db, farmer)
+    req, profile = await farmer_service.submit_profile_change_request(
+        db, farmer=farmer, updates=updates
+    )
     if not profile.farmer_code:
         await farmer_service.ensure_farmer_code(db, profile)
-
-    if updates.get("email") and updates["email"] != farmer.email:
-        taken = await db.execute(select(User.id).where(User.email == updates["email"], User.id != farmer.id))
-        if taken.scalar_one_or_none() is not None:
-            raise ConflictError("That email address is already used by another account")
-
-    if "aadhaar_number" in updates and updates["aadhaar_number"] is not None:
-        updates["aadhaar_number"] = encrypt_aadhaar(updates["aadhaar_number"])
-
-    audit_safe: dict[str, str] = {}
-    for field, value in updates.items():
-        setattr(farmer if field in USER_FIELDS else profile, field, value)
-        audit_safe[field] = "[REDACTED]" if field == "aadhaar_number" else str(value)
-    await db.flush()
-    if audit_safe:
-        await notification_service.notify_roles(
-            db,
-            roles=[UserRole.MANAGER, UserRole.SUPER_ADMIN],
-            title="Farmer profile updated",
-            message=f"{farmer.name} updated their profile details.",
-            type_=NotificationType.INFO,
-            reference_type="user",
-            reference_id=farmer.id,
-        )
-    await audit_service.record(
-        db, actor_id=farmer.id, action="profile.update", entity_type="user", entity_id=farmer.id,
-        new_value=audit_safe,
-    )
     latest_bank_req = await _load_latest_bank_request(db, farmer.id)
-    return SuccessResponse(data=profile_out(farmer, profile, latest_bank_request=latest_bank_req), message="Profile updated")
+    msg = (
+        "Your changes were submitted for approval."
+        if req is not None
+        else "No changes detected."
+    )
+    return SuccessResponse(
+        data=profile_out(farmer, profile, latest_bank_request=latest_bank_req),
+        message=msg,
+    )
 
 
 @router.post("/bank-request", response_model=SuccessResponse[s.BankChangeOut], status_code=201)

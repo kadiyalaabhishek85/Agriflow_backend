@@ -4,6 +4,8 @@ from decimal import Decimal
 
 from pydantic import BaseModel, Field, field_validator
 
+from app.integrations.storage import is_local_device_path
+
 from app.models.enums import PaymentStatus
 from app.schemas.common import ORMBase
 from app.schemas.warehouse import WarehouseBrief
@@ -47,6 +49,13 @@ class SeedCreate(BaseModel):
     description: str | None = None
     image_url: str | None = None
 
+    @field_validator("image_url")
+    @classmethod
+    def _reject_local_device_path(cls, value: str | None) -> str | None:
+        if is_local_device_path(value):
+            raise ValueError("Local device file paths cannot be saved as seed image URLs")
+        return value
+
 
 class SeedUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=2, max_length=120)
@@ -63,6 +72,13 @@ class SeedUpdate(BaseModel):
     description: str | None = None
     image_url: str | None = None
     is_active: bool | None = None
+
+    @field_validator("image_url")
+    @classmethod
+    def _reject_local_device_path(cls, value: str | None) -> str | None:
+        if is_local_device_path(value):
+            raise ValueError("Local device file paths cannot be saved as seed image URLs")
+        return value
 
 
 class SeedDeleteRequest(BaseModel):
