@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 
 from sqlalchemy import String, cast, func, or_, select
+from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -217,10 +218,23 @@ async def submit_profile_change_request(
     return req, profile
 
 
+async def _profile_change_requests_available(db: AsyncSession) -> bool:
+    try:
+        async with db.begin_nested():
+            await db.execute(select(ProfileChangeRequest.id).limit(1))
+        return True
+    except ProgrammingError as exc:
+        if "profile_change_requests" in str(exc):
+            return False
+        raise
+
+
 async def get_pending_profile_requests_map(
     db: AsyncSession, *, farmer_ids: list[uuid.UUID]
 ) -> dict[uuid.UUID, ProfileChangeRequest]:
     if not farmer_ids:
+        return {}
+    if not await _profile_change_requests_available(db):
         return {}
     rows = (
         await db.execute(
@@ -241,6 +255,8 @@ async def get_pending_profile_requests_map(
 async def list_profile_change_requests(
     db: AsyncSession, *, params: PageParams, status_filter: str | None = None
 ) -> tuple[list[tuple[ProfileChangeRequest, User]], int]:
+    if not await _profile_change_requests_available(db):
+        return [], 0
     query = select(ProfileChangeRequest, User).join(User, User.id == ProfileChangeRequest.farmer_id)
     count_query = select(func.count()).select_from(ProfileChangeRequest)
     if status_filter and status_filter.strip():
@@ -514,7 +530,7 @@ async def list_farmers(
 
     if params.status and params.status.strip():
         normalized_status = params.status.strip().lower()
-        if normalized_status == "pending":
+        if normalized_status == "pending" and await _profile_change_requests_available(db):
             pending_req_farmer_ids = select(ProfileChangeRequest.farmer_id).where(
                 ProfileChangeRequest.status == BankRequestStatus.PENDING
             )
